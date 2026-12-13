@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Med Download - Tarayıcı Yakalayıcı",
+  "version": "0.1.0",
+  "description": "Dosya ve video bağlantılarını yakalayıp Med Download masaüstü uygulamasına aktarır.",
+  "permissions": [
+    "contextMenus",
+    "downloads",
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:17890/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Med Download"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "med-download@local",
+      "strict_min_version": "121.0"
+    }
+  }
+}

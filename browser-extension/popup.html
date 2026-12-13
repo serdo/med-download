@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <title>Med Download</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      background: #1e2024;
+      color: #f1f3f5;
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #343a40;
+    }
+    .title {
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .badge {
+      padding: 3px 8px;
+      border-radius: 10px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-ok {
+      background: #1b4332;
+      color: #74c69d;
+    }
+    .badge-off {
+      background: #4a1c1c;
+      color: #ff8787;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 14px;
+      background: #26292e;
+      padding: 8px 10px;
+      border-radius: 6px;
+    }
+    button {
+      width: 100%;
+      padding: 9px 12px;
+      margin-bottom: 8px;
+      border: none;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #228be6;
+      color: #ffffff;
+    }
+    .btn-primary:hover {
+      background: #1c7ed6;
+    }
+    .btn-secondary {
+      background: #343a40;
+      color: #f1f3f5;
+    }
+    .btn-secondary:hover {
+      background: #495057;
+    }
+    #feedback {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #adb5bd;
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">Med Download</span>
+    <span id="statusBadge" class="badge badge-off">Kontrol ediliyor...</span>
+  </div>
+
+  <label class="toggle-row">
+    <input type="checkbox" id="autoCaptureToggle" checked>
+    <span>Dosyaları otomatik yakala (5 MB+ / arşiv / medya)</span>
+  </label>
+
+  <button id="btnAnalyzeMedia" class="btn-primary">Bu Sayfadaki Videoyu Analiz Et</button>
+  <button id="btnDownloadPage" class="btn-secondary">Sayfa Bağlantısını Dosya Olarak İndir</button>
+
+  <div id="feedback"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
