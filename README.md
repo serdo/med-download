@@ -14,7 +14,7 @@ Linux masaüstü dağıtımları için geliştirilmiş; çok parçalı hızland�
 ## Hızlı Kurulum (Debian / Ubuntu / Mint / Arch / Fedora)
 
 ```bash
-git clone https://github.com/serdo/med-download.git
+git clone https://github.com/serdarname/med-download.git
 cd med-download
 ./setup.sh
 ```
