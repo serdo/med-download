@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -29,10 +30,10 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
-    QMenu,
 )
 
 from med_download import __app_name__, __version__
+from med_download.bridge import BrowserBridgeServer, CaptureRequest
 from med_download.config import AppConfig, ConfigManager
 from med_download.manager import DownloadItemView, DownloadManager, ManagerError
 from med_download.media import MediaFormatOption, MediaInfo
@@ -76,6 +77,12 @@ def _format_duration(seconds: int | None) -> str:
     if hours > 0:
         return f"{hours:02d}:{mins:02d}:{secs:02d}"
     return f"{mins:02d}:{secs:02d}"
+
+
+class BridgeSignalEmitter(QObject):
+    """Arka plan HTTP köprüsünden gelen yakalamaları ana Qt iş parçacığına taşır."""
+
+    capture_received = Signal(object)
 
 
 class MediaInspectWorker(QThread):
@@ -243,6 +250,10 @@ class MainWindow(QMainWindow):
         self._inspect_worker: MediaInspectWorker | None = None
         self._items_by_id: dict[int, DownloadItemView] = {}
 
+        self._bridge_emitter = BridgeSignalEmitter(self)
+        self._bridge_emitter.capture_received.connect(self._on_browser_capture)
+        self.bridge = BrowserBridgeServer(on_capture=self._bridge_emitter.capture_received.emit)
+
         self.setWindowTitle(f"{__app_name__} v{__version__}")
         self.resize(960, 560)
 
@@ -254,7 +265,9 @@ class MainWindow(QMainWindow):
 
         try:
             self.manager.start()
-            self.status_bar.showMessage("İndirme motoru hazır.")
+            bridge_active = self.bridge.start()
+            bridge_note = "Tarayıcı köprüsü aktif." if bridge_active else "Tarayıcı köprüsü başlatılamadı."
+            self.status_bar.showMessage(f"İndirme motoru hazır. {bridge_note}")
         except ManagerError as exc:
             QMessageBox.critical(self, "Motor Hatası", str(exc))
             self.status_bar.showMessage(f"Hata: {exc}")
@@ -356,9 +369,14 @@ class MainWindow(QMainWindow):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray_icon.show()
 
+    def _notify_tray(self, title: str, message: str) -> None:
+        if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+            self.tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 3500)
+
     def _restore_from_tray(self) -> None:
         self.showNormal()
         self.activateWindow()
+        self.raise_()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -375,6 +393,33 @@ class MainWindow(QMainWindow):
         if not first_item:
             return None
         return int(first_item.data(Qt.ItemDataRole.UserRole))
+
+    def _on_browser_capture(self, request: CaptureRequest) -> None:
+        """Tarayıcı eklentisinden yakalanan dosya veya video bağlantısını işler."""
+        headers: dict[str, str] = {}
+        if request.referer:
+            headers["Referer"] = request.referer
+        if request.user_agent:
+            headers["User-Agent"] = request.user_agent
+
+        if request.mode == "media":
+            self._restore_from_tray()
+            self.url_input.setText(request.url)
+            self._notify_tray("Video Yakalandı", "Kalite seçenekleri analiz ediliyor...")
+            self._start_media_inspection(request.url)
+            return
+
+        try:
+            record = self.manager.start_file_download(
+                url=request.url,
+                filename=request.filename,
+                headers=headers or None,
+            )
+            self.refresh_downloads()
+            self._notify_tray("İndirme Başlatıldı", f"{record.filename} indiriliyor.")
+        except ManagerError as exc:
+            self._restore_from_tray()
+            QMessageBox.critical(self, "Tarayıcı Yakalama Hatası", str(exc))
 
     def refresh_downloads(self) -> None:
         selected_id = self._selected_record_id()
@@ -430,8 +475,9 @@ class MainWindow(QMainWindow):
             if selected_id is not None and item.id == selected_id:
                 self.table.selectRow(row_idx)
 
+        bridge_tag = "Köprü: Aktif" if self.bridge.is_running else "Köprü: Kapalı"
         self.status_bar.showMessage(
-            f"Aktif indirme: {active_count}  |  Toplam hız: {_format_speed(total_speed)}  |  Toplam kayıt: {len(items)}"
+            f"Aktif indirme: {active_count}  |  Toplam hız: {_format_speed(total_speed)}  |  Toplam kayıt: {len(items)}  |  {bridge_tag}"
         )
 
     def handle_file_download(self) -> None:
@@ -450,6 +496,12 @@ class MainWindow(QMainWindow):
         url = self.url_input.text().strip()
         if not url:
             QMessageBox.warning(self, "Uyarı", "Lütfen analiz edilecek video veya yayın bağlantısını yapıştırın.")
+            return
+        self._start_media_inspection(url)
+
+    def _start_media_inspection(self, url: str) -> None:
+        if self._inspect_worker is not None and self._inspect_worker.isRunning():
+            QMessageBox.information(self, "Bilgi", "Şu anda başka bir bağlantı analiz ediliyor, lütfen bekleyin.")
             return
 
         self.btn_analyze_media.setEnabled(False)
@@ -552,6 +604,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.refresh_timer.stop()
+        self.bridge.stop()
         self.manager.shutdown()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
