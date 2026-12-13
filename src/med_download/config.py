@@ -15,6 +15,7 @@ class AppConfig:
     max_download_speed_kbps: int = 0  # 0 = Sınırsız
     language: str = "tr"
     check_updates_on_start: bool = True
+    show_extension_prompt_on_start: bool = True
 
     @classmethod
     def default(cls) -> "AppConfig":

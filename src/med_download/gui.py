@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
@@ -8,10 +11,12 @@ from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -37,6 +42,50 @@ from med_download.bridge import BrowserBridgeServer, CaptureRequest
 from med_download.config import AppConfig, ConfigManager
 from med_download.manager import DownloadItemView, DownloadManager, ManagerError
 from med_download.media import MediaFormatOption, MediaInfo
+from med_download.tools import locate_tool
+from med_download.updater import UpdaterError, update_ytdlp
+
+
+@dataclass(frozen=True)
+class DetectedBrowser:
+    name: str
+    binary: str
+    extensions_url: str
+    is_firefox: bool = False
+
+
+def _detect_installed_browsers() -> list[DetectedBrowser]:
+    candidates = [
+        ("Brave", ("brave-browser", "brave"), "brave://extensions", False),
+        ("Google Chrome", ("google-chrome", "google-chrome-stable"), "chrome://extensions", False),
+        ("Chromium", ("chromium", "chromium-browser"), "chrome://extensions", False),
+        ("Firefox", ("firefox", "firefox-esr"), "about:debugging#/runtime/this-firefox", True),
+    ]
+    found: list[DetectedBrowser] = []
+    for name, binaries, ext_url, is_ff in candidates:
+        for cmd in binaries:
+            resolved = shutil.which(cmd)
+            if resolved:
+                found.append(
+                    DetectedBrowser(
+                        name=name,
+                        binary=resolved,
+                        extensions_url=ext_url,
+                        is_firefox=is_ff,
+                    )
+                )
+                break
+    return found
+
+
+def _resolve_extension_dir() -> Path:
+    repo_candidate = Path(__file__).resolve().parents[2] / "browser-extension"
+    if repo_candidate.is_dir():
+        return repo_candidate
+    cwd_candidate = Path.cwd() / "browser-extension"
+    if cwd_candidate.is_dir():
+        return cwd_candidate
+    return repo_candidate
 
 
 def _format_bytes(num: int) -> str:
@@ -104,6 +153,248 @@ class MediaInspectWorker(QThread):
             self.failed.emit(str(exc))
         except Exception as exc:
             self.failed.emit(f"Beklenmeyen analiz hatası: {exc}")
+
+
+class YtDlpUpdateWorker(QThread):
+    """yt-dlp güncellemesini arka planda indirir ve doğrular."""
+
+    status_changed = Signal(str)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def run(self) -> None:
+        try:
+            result_msg = update_ytdlp(on_status=self.status_changed.emit)
+            self.finished_ok.emit(result_msg)
+        except UpdaterError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(f"Beklenmeyen güncelleme hatası: {exc}")
+
+
+class YtDlpUpdaterDialog(QDialog):
+    """yt-dlp sürüm bilgisi ve tek tıkla güncelleme penceresi."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._worker: YtDlpUpdateWorker | None = None
+
+        self.setWindowTitle("yt-dlp Güncelleme Yöneticisi - Med Download")
+        self.setMinimumWidth(480)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        info = QLabel(
+            "Video ve yayın siteleri zamanla altyapılarını değiştirebilir. "
+            "Medya analizinin sorunsuz çalışması için <b>yt-dlp</b> bileşenini buradan güncelleyebilirsiniz."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        self.current_label = QLabel()
+        self.current_label.setWordWrap(True)
+        layout.addWidget(self.current_label)
+        self._refresh_current_info()
+
+        self.progress_label = QLabel("Güncellemek için aşağıdaki düğmeye basın.")
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setStyleSheet("color: #1c7ed6; font-weight: bold;")
+        layout.addWidget(self.progress_label)
+
+        btn_row = QHBoxLayout()
+        self.btn_update = QPushButton("Şimdi Güncelle")
+        self.btn_update.clicked.connect(self._start_update)
+
+        self.btn_close = QPushButton("Kapat")
+        self.btn_close.clicked.connect(self.accept)
+
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_update)
+        btn_row.addWidget(self.btn_close)
+        layout.addLayout(btn_row)
+
+    def _refresh_current_info(self) -> None:
+        status = locate_tool("yt-dlp")
+        if status.found:
+            self.current_label.setText(
+                f"<b>Mevcut Sürüm:</b> {status.version or 'Bilinmiyor'} ({status.source})<br>"
+                f"<b>Konum:</b> <code>{status.path}</code>"
+            )
+        else:
+            self.current_label.setText("<b>Mevcut Sürüm:</b> Kurulu değil (güncelleme ile yerel dizine kurulacak)")
+
+    def _start_update(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.btn_update.setEnabled(False)
+        self.btn_close.setEnabled(False)
+        self._worker = YtDlpUpdateWorker(self)
+        self._worker.status_changed.connect(self.progress_label.setText)
+        self._worker.finished_ok.connect(self._on_done)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _on_done(self, msg: str) -> None:
+        self.btn_update.setEnabled(True)
+        self.btn_close.setEnabled(True)
+        self.progress_label.setStyleSheet("color: #2b8a3e; font-weight: bold;")
+        self.progress_label.setText(msg)
+        self._refresh_current_info()
+
+    def _on_failed(self, err: str) -> None:
+        self.btn_update.setEnabled(True)
+        self.btn_close.setEnabled(True)
+        self.progress_label.setStyleSheet("color: #c92a2a; font-weight: bold;")
+        self.progress_label.setText(err)
+
+
+class BrowserExtensionDialog(QDialog):
+    """Tarayıcı eklentisini kolayca yüklemek için rehber ve yardımcı pencere."""
+
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        startup_mode: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.config_manager = config_manager
+        self.config = config_manager.load()
+        self.extension_dir = _resolve_extension_dir()
+        self.browsers = _detect_installed_browsers()
+
+        self.setWindowTitle("Tarayıcı Eklentisi Kurulumu - Med Download")
+        self.setMinimumWidth(580)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "<b>Tarayıcınızdan tek tıkla dosya ve video yakalamak için Med Download eklentisini yükleyin.</b><br>"
+            "Eklenti yüklendiğinde program açıkken 5 MB üzeri dosyalar otomatik yakalanır ve video sayfalarına "
+            "sağ tıklayıp kalite seçebilirsiniz."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        # Klasör yolu kutusu
+        path_group = QGroupBox("1. Eklenti Klasörü")
+        path_layout = QHBoxLayout(path_group)
+        self.path_edit = QLineEdit(str(self.extension_dir))
+        self.path_edit.setReadOnly(True)
+
+        btn_copy_path = QPushButton("Yolu Kopyala")
+        btn_copy_path.clicked.connect(self._copy_extension_path)
+
+        btn_open_dir = QPushButton("Klasörü Aç")
+        btn_open_dir.clicked.connect(self._open_extension_dir)
+
+        path_layout.addWidget(self.path_edit, 1)
+        path_layout.addWidget(btn_copy_path)
+        path_layout.addWidget(btn_open_dir)
+        layout.addWidget(path_group)
+
+        # Algılanan tarayıcılar kutusu
+        browser_group = QGroupBox("2. Tarayıcı Uzantılar Sayfasını Aç")
+        browser_layout = QVBoxLayout(browser_group)
+
+        if self.browsers:
+            browser_layout.addWidget(
+                QLabel("Bilgisayarınızda algılanan tarayıcılar (tıklayınca uzantı adresi panoya kopyalanır ve tarayıcı açılır):")
+            )
+            btn_row = QHBoxLayout()
+            for browser in self.browsers:
+                btn = QPushButton(f"{browser.name} Uzantılarını Aç")
+                btn.clicked.connect(lambda _checked=False, b=browser: self._launch_browser(b))
+                btn_row.addWidget(btn)
+            browser_layout.addLayout(btn_row)
+        else:
+            browser_layout.addWidget(
+                QLabel("Otomatik tarayıcı algılanamadı. Tarayıcınızı açıp adres çubuğuna aşağıdakilerden birini yazın:")
+            )
+            fallback_row = QHBoxLayout()
+            for label, url_text in (
+                ("Brave Adresini Kopyala", "brave://extensions"),
+                ("Chrome Adresini Kopyala", "chrome://extensions"),
+                ("Firefox Adresini Kopyala", "about:debugging#/runtime/this-firefox"),
+            ):
+                btn = QPushButton(label)
+                btn.clicked.connect(lambda _checked=False, u=url_text: self._copy_url_only(u))
+                fallback_row.addWidget(btn)
+            browser_layout.addLayout(fallback_row)
+
+        layout.addWidget(browser_group)
+
+        # Kurulum adımları özeti
+        steps_group = QGroupBox("3. Kurulum Adımları (Tek Seferlik)")
+        steps_layout = QVBoxLayout(steps_group)
+        steps_label = QLabel(
+            "• <b>Brave / Chrome / Chromium:</b> Adres çubuğuna <code>brave://extensions</code> veya "
+            "<code>chrome://extensions</code> yapıştırın → Sağ üstten <b>Geliştirici modu</b>nu açın → "
+            "<b>Paketlenmemiş öğe yükle</b> deyip yukarıdaki <code>browser-extension</code> klasörünün içindeyken "
+            "sağ alttan <b>Seç</b> düğmesine basın.<br>"
+            "• <b>Firefox:</b> Adres çubuğuna <code>about:debugging#/runtime/this-firefox</code> yapıştırın → "
+            "<b>Geçici Eklenti Yükle</b> deyip klasör içindeki <code>manifest.json</code> dosyasını seçin."
+        )
+        steps_label.setWordWrap(True)
+        steps_layout.addWidget(steps_label)
+        layout.addWidget(steps_group)
+
+        self.feedback_label = QLabel("")
+        self.feedback_label.setWordWrap(True)
+        self.feedback_label.setStyleSheet("color: #1c7ed6; font-weight: bold;")
+        layout.addWidget(self.feedback_label)
+
+        # Alt satır: bir daha gösterme + kapat
+        bottom_row = QHBoxLayout()
+        self.dont_show_checkbox = QCheckBox("Program açılışında bu pencereyi bir daha gösterme")
+        self.dont_show_checkbox.setChecked(not self.config.show_extension_prompt_on_start)
+        bottom_row.addWidget(self.dont_show_checkbox, 1)
+
+        close_label = "Daha Sonra / Kapat" if startup_mode else "Kapat"
+        btn_close = QPushButton(close_label)
+        btn_close.clicked.connect(self._save_and_close)
+        bottom_row.addWidget(btn_close)
+        layout.addLayout(bottom_row)
+
+    def _copy_extension_path(self) -> None:
+        QApplication.clipboard().setText(str(self.extension_dir))
+        self.feedback_label.setText("Eklenti klasör yolu panoya kopyalandı.")
+
+    def _open_extension_dir(self) -> None:
+        if self.extension_dir.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.extension_dir)))
+            self.feedback_label.setText("Eklenti klasörü dosya yöneticisinde açıldı.")
+        else:
+            QMessageBox.warning(self, "Klasör Bulunamadı", f"Klasör mevcut değil: {self.extension_dir}")
+
+    def _copy_url_only(self, ext_url: str) -> None:
+        QApplication.clipboard().setText(ext_url)
+        self.feedback_label.setText(f"'{ext_url}' panoya kopyalandı. Tarayıcı adres çubuğuna yapıştırıp Enter'a basın.")
+
+    def _launch_browser(self, browser: DetectedBrowser) -> None:
+        QApplication.clipboard().setText(browser.extensions_url)
+        try:
+            subprocess.Popen([browser.binary], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.feedback_label.setText(
+                f"{browser.name} açıldı ve '{browser.extensions_url}' panoya kopyalandı. "
+                "Adres çubuğuna Ctrl+V ile yapıştırıp Enter'a basın."
+            )
+        except OSError as exc:
+            self.feedback_label.setText(
+                f"Tarayıcı başlatılamadı ({exc}), ancak '{browser.extensions_url}' panoya kopyalandı."
+            )
+
+    def _save_and_close(self) -> None:
+        self.config.show_extension_prompt_on_start = not self.dont_show_checkbox.isChecked()
+        self.config_manager.save(self.config)
+        self.accept()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.config.show_extension_prompt_on_start = not self.dont_show_checkbox.isChecked()
+        self.config_manager.save(self.config)
+        event.accept()
 
 
 class QualitySelectionDialog(QDialog):
@@ -212,6 +503,10 @@ class SettingsDialog(QDialog):
         self.speed_spin.setValue(self.config.max_download_speed_kbps)
         form.addRow("Hız Limiti:", self.speed_spin)
 
+        self.prompt_ext_checkbox = QCheckBox("Açılışta tarayıcı eklentisi kurulum penceresini göster")
+        self.prompt_ext_checkbox.setChecked(self.config.show_extension_prompt_on_start)
+        form.addRow("", self.prompt_ext_checkbox)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox()
@@ -236,6 +531,7 @@ class SettingsDialog(QDialog):
         self.config.max_concurrent_downloads = self.concurrent_spin.value()
         self.config.connections_per_file = self.connections_spin.value()
         self.config.max_download_speed_kbps = self.speed_spin.value()
+        self.config.show_extension_prompt_on_start = self.prompt_ext_checkbox.isChecked()
         self.config_manager.save(self.config)
         self.accept()
 
@@ -255,7 +551,7 @@ class MainWindow(QMainWindow):
         self.bridge = BrowserBridgeServer(on_capture=self._bridge_emitter.capture_received.emit)
 
         self.setWindowTitle(f"{__app_name__} v{__version__}")
-        self.resize(960, 560)
+        self.resize(1020, 560)
 
         app_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown)
         self.setWindowIcon(app_icon)
@@ -277,6 +573,9 @@ class MainWindow(QMainWindow):
         self.refresh_timer.timeout.connect(self.refresh_downloads)
         self.refresh_timer.start()
         self.refresh_downloads()
+
+        if self.config_manager.load().show_extension_prompt_on_start:
+            QTimer.singleShot(350, lambda: self.handle_extension_setup(startup_mode=True))
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -315,6 +614,12 @@ class MainWindow(QMainWindow):
         self.btn_open_folder = QPushButton("Klasörü Aç")
         self.btn_open_folder.clicked.connect(self.handle_open_folder)
 
+        self.btn_extension = QPushButton("Tarayıcı Eklentisi")
+        self.btn_extension.clicked.connect(lambda: self.handle_extension_setup(startup_mode=False))
+
+        self.btn_update_ytdlp = QPushButton("yt-dlp Güncelle")
+        self.btn_update_ytdlp.clicked.connect(self.handle_ytdlp_update)
+
         self.btn_settings = QPushButton("Ayarlar")
         self.btn_settings.clicked.connect(self.handle_settings)
 
@@ -326,6 +631,8 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.btn_remove)
         action_row.addWidget(self.btn_open_folder)
         action_row.addStretch(1)
+        action_row.addWidget(self.btn_extension)
+        action_row.addWidget(self.btn_update_ytdlp)
         action_row.addWidget(self.btn_settings)
         action_row.addWidget(self.btn_tray)
         root.addLayout(action_row)
@@ -357,10 +664,13 @@ class MainWindow(QMainWindow):
         tray_menu = QMenu()
         show_action = QAction("Pencereyi Göster", self)
         show_action.triggered.connect(self._restore_from_tray)
+        ext_action = QAction("Tarayıcı Eklentisi Kurulumu", self)
+        ext_action.triggered.connect(lambda: self.handle_extension_setup(startup_mode=False))
         quit_action = QAction("Çıkış", self)
         quit_action.triggered.connect(self.close)
 
         tray_menu.addAction(show_action)
+        tray_menu.addAction(ext_action)
         tray_menu.addSeparator()
         tray_menu.addAction(quit_action)
 
@@ -593,6 +903,14 @@ class MainWindow(QMainWindow):
             target = Path(self.config_manager.load().download_dir)
         target.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def handle_extension_setup(self, startup_mode: bool = False) -> None:
+        dialog = BrowserExtensionDialog(self.config_manager, startup_mode=startup_mode, parent=self)
+        dialog.exec()
+
+    def handle_ytdlp_update(self) -> None:
+        dialog = YtDlpUpdaterDialog(self)
+        dialog.exec()
 
     def handle_settings(self) -> None:
         dialog = SettingsDialog(self.config_manager, self)
