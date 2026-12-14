@@ -172,7 +172,7 @@ QPushButton {
     color: #e6edf3;
     border: 1px solid #2e3546;
     border-radius: 8px;
-    padding: 7px 13px;
+    padding: 6px 9px;
     font-weight: 600;
 }
 QPushButton:hover {
@@ -973,7 +973,8 @@ class MainWindow(QMainWindow):
         self.bridge = BrowserBridgeServer(on_capture=self._bridge_emitter.capture_received.emit)
 
         self.setWindowTitle(f"{__app_name__} v{__version__} • {INSTAGRAM_HANDLE}")
-        self.resize(1200, 640)
+        self.resize(1020, 560)
+        self.setMinimumSize(820, 480)
 
         app_icon = build_app_icon()
         self.setWindowIcon(app_icon)
@@ -1010,7 +1011,7 @@ class MainWindow(QMainWindow):
         # Sol Kategori Kenar Çubuğu
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(235)
+        sidebar.setFixedWidth(205)
         side_layout = QVBoxLayout(sidebar)
         side_layout.setContentsMargins(12, 14, 12, 14)
         side_layout.setSpacing(10)
@@ -1031,7 +1032,8 @@ class MainWindow(QMainWindow):
         brand_texts.setSpacing(1)
         title_lbl = QLabel(__app_name__)
         title_lbl.setObjectName("brandTitle")
-        sub_lbl = QLabel(f"Linux Sürümü v{__version__}")
+        self.sub_lbl = QLabel(tr(self._lang, "linux_edition", version=__version__))
+        sub_lbl = self.sub_lbl
         sub_lbl.setObjectName("brandSub")
         brand_texts.addWidget(title_lbl)
         brand_texts.addWidget(sub_lbl)
@@ -1120,7 +1122,7 @@ class MainWindow(QMainWindow):
 
         # Araç düğmeleri çubuğu
         action_row = QHBoxLayout()
-        action_row.setSpacing(6)
+        action_row.setSpacing(4)
         self.btn_pause = QPushButton("Duraklat")
         self.btn_pause.clicked.connect(self.handle_pause)
 
@@ -1169,7 +1171,7 @@ class MainWindow(QMainWindow):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Listede ara (dosya adı)...")
-        self.search_input.setMaximumWidth(260)
+        self.search_input.setMaximumWidth(210)
         self.search_input.textChanged.connect(self._on_search_changed)
 
         self.active_count_label = QLabel("0 kayıt")
@@ -1219,6 +1221,7 @@ class MainWindow(QMainWindow):
     def _apply_language(self) -> None:
         L = self._lang
         self.lang_btn.setText(tr(L, "lang_switch_btn"))
+        self.sub_lbl.setText(tr(L, "linux_edition", version=__version__))
         self.cat_header.setText(tr(L, "categories"))
         self.url_input.setPlaceholderText(tr(L, "url_placeholder"))
         self.search_input.setPlaceholderText(tr(L, "search_placeholder"))
@@ -1399,7 +1402,7 @@ class MainWindow(QMainWindow):
             if _matches_category(it, self._current_category)
             and (not self._search_query or self._search_query in it.filename.lower())
         ]
-        self.active_count_label.setText(f"{len(filtered_items)} kayıt gösteriliyor")
+        self.active_count_label.setText(tr(self._lang, "records_shown", count=len(filtered_items)))
 
         self.table.setRowCount(len(filtered_items))
         total_speed = 0
