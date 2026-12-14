@@ -4,12 +4,39 @@ import json
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Callable
+from urllib.parse import urlsplit
 
 from med_download import __app_name__, __version__
 
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 17890
+
+_HEADERS_LOCK = threading.Lock()
+_CAPTURED_HEADERS: dict[str, dict[str, str]] = {}
+
+
+def remember_captured_headers(url: str, headers: dict[str, str]) -> None:
+    clean = {k: v for k, v in headers.items() if v}
+    if not url or not clean:
+        return
+    netloc = urlsplit(url).netloc
+    with _HEADERS_LOCK:
+        _CAPTURED_HEADERS[url] = dict(clean)
+        if netloc:
+            _CAPTURED_HEADERS[f"host:{netloc}"] = dict(clean)
+
+
+def get_captured_headers(url: str) -> dict[str, str]:
+    if not url:
+        return {}
+    netloc = urlsplit(url).netloc
+    with _HEADERS_LOCK:
+        if url in _CAPTURED_HEADERS:
+            return dict(_CAPTURED_HEADERS[url])
+        if netloc and f"host:{netloc}" in _CAPTURED_HEADERS:
+            return dict(_CAPTURED_HEADERS[f"host:{netloc}"])
+    return {}
 
 
 @dataclass(frozen=True)
@@ -19,6 +46,8 @@ class CaptureRequest:
     filename: str | None = None
     referer: str | None = None
     user_agent: str | None = None
+    cookie: str | None = None
+    title: str | None = None
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
@@ -28,147 +57,139 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
     def __init__(
         self,
         server_address: tuple[str, int],
-        handler_cls: type[BaseHTTPRequestHandler],
-        on_capture: Callable[[CaptureRequest], None] | None,
+        on_capture: Callable[[CaptureRequest], None],
     ) -> None:
-        super().__init__(server_address, handler_cls)
+        super().__init__(server_address, _BridgeRequestHandler)
         self.on_capture = on_capture
 
 
 class _BridgeRequestHandler(BaseHTTPRequestHandler):
     server: _BridgeHTTPServer
 
-    def log_message(self, format: str, *args: object) -> None:
-        return  # Konsolu gereksiz HTTP günlükleriyle doldurma
+    def log_message(self, format: str, *args) -> None:
+        return
 
-    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+    def _send_json(self, status_code: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        self._send_json(204, {})
 
     def do_GET(self) -> None:
-        if self.path == "/api/ping":
+        if self.path.rstrip("/") == "/health":
             self._send_json(
                 200,
                 {
                     "ok": True,
                     "app": __app_name__,
                     "version": __version__,
-                    "status": "Hazır",
                 },
             )
             return
-
-        self._send_json(404, {"ok": False, "error": "Bilinmeyen uç nokta."})
+        self._send_json(404, {"ok": False, "error": "Bulunamadı"})
 
     def do_POST(self) -> None:
-        if self.path != "/api/capture":
-            self._send_json(404, {"ok": False, "error": "Bilinmeyen uç nokta."})
+        if self.path.rstrip("/") != "/capture":
+            self._send_json(404, {"ok": False, "error": "Bulunamadı"})
+            return
+
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 262_144:
+            self._send_json(400, {"ok": False, "error": "Geçersiz istek boyutu"})
             return
 
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-            data = json.loads(raw_body)
-        except (ValueError, json.JSONDecodeError):
-            self._send_json(400, {"ok": False, "error": "Geçersiz JSON verisi."})
+            raw = self.rfile.read(length).decode("utf-8")
+            data = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"ok": False, "error": "Geçersiz JSON verisi"})
             return
 
         url = str(data.get("url") or "").strip()
-        if not url or not (url.startswith("http://") or url.startswith("https://")):
-            self._send_json(400, {"ok": False, "error": "Geçerli bir HTTP/HTTPS bağlantısı gerekli."})
+        if not url.startswith(("http://", "https://")):
+            self._send_json(400, {"ok": False, "error": "Geçersiz URL"})
             return
 
         mode = str(data.get("mode") or "file").strip().lower()
         if mode not in ("file", "media"):
             mode = "file"
 
-        filename = str(data["filename"]).strip() if data.get("filename") else None
-        referer = str(data["referer"]).strip() if data.get("referer") else None
-        user_agent = str(data["user_agent"]).strip() if data.get("user_agent") else None
+        referer = str(data.get("referer") or "").strip() or None
+        user_agent = str(data.get("user_agent") or "").strip() or None
+        cookie = str(data.get("cookie") or "").strip() or None
+        title = str(data.get("title") or "").strip() or None
+
+        captured_map: dict[str, str] = {}
+        if referer:
+            captured_map["Referer"] = referer
+        if user_agent:
+            captured_map["User-Agent"] = user_agent
+        if cookie:
+            captured_map["Cookie"] = cookie
+        remember_captured_headers(url, captured_map)
 
         req = CaptureRequest(
             url=url,
             mode=mode,
-            filename=filename,
+            filename=str(data.get("filename") or "").strip() or None,
             referer=referer,
             user_agent=user_agent,
+            cookie=cookie,
+            title=title,
         )
-
-        if self.server.on_capture:
-            try:
-                self.server.on_capture(req)
-            except Exception as exc:
-                self._send_json(500, {"ok": False, "error": f"İstek işlenemedi: {exc}"})
-                return
-
-        self._send_json(
-            200,
-            {
-                "ok": True,
-                "message": "Bağlantı Med Download uygulamasına iletildi.",
-            },
-        )
+        self.server.on_capture(req)
+        self._send_json(202, {"ok": True, "accepted": True, "mode": mode})
 
 
 class BrowserBridgeServer:
-    """Tarayıcı eklentisi ile masaüstü uygulaması arasındaki yerel HTTP köprüsü."""
+    """Tarayıcı eklentisinden gelen istekleri dinleyen yerel HTTP köprüsü."""
 
     def __init__(
         self,
+        on_capture: Callable[[CaptureRequest], None],
         host: str = DEFAULT_BRIDGE_HOST,
         port: int = DEFAULT_BRIDGE_PORT,
-        on_capture: Callable[[CaptureRequest], None] | None = None,
     ) -> None:
+        self.on_capture = on_capture
         self.host = host
         self.port = port
-        self.on_capture = on_capture
-        self._server: _BridgeHTTPServer | None = None
+        self._httpd: _BridgeHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property
     def is_running(self) -> bool:
-        return self._server is not None and self._thread is not None and self._thread.is_alive()
+        return self._httpd is not None and self._thread is not None and self._thread.is_alive()
 
     def start(self) -> bool:
-        """Yerel köprü sunucusunu arka planda başlatır."""
         if self.is_running:
             return True
         try:
-            self._server = _BridgeHTTPServer(
-                (self.host, self.port),
-                _BridgeRequestHandler,
-                self.on_capture,
-            )
+            self._httpd = _BridgeHTTPServer((self.host, self.port), self.on_capture)
         except OSError:
-            self._server = None
+            self._httpd = None
             return False
 
         self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            name="med-download-bridge",
+            target=self._httpd.serve_forever,
+            name="med-browser-bridge",
             daemon=True,
         )
         self._thread.start()
         return True
 
     def stop(self) -> None:
-        """Yerel köprü sunucusunu temiz şekilde kapatır."""
-        if self._server:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        self._thread = None
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None

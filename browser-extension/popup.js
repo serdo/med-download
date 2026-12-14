@@ -1,78 +1,94 @@
 const BRIDGE_BASE = "http://127.0.0.1:17890";
 
-const statusBadge = document.getElementById("statusBadge");
-const autoCaptureToggle = document.getElementById("autoCaptureToggle");
-const btnAnalyzeMedia = document.getElementById("btnAnalyzeMedia");
-const btnDownloadPage = document.getElementById("btnDownloadPage");
-const feedback = document.getElementById("feedback");
+async function refreshPopup() {
+  const badge = document.getElementById("statusBadge");
+  const toggle = document.getElementById("autoToggle");
+  const streamList = document.getElementById("streamList");
 
-async function checkStatus() {
+  const { autoCapture = true } = await chrome.storage.local.get({ autoCapture: true });
+  toggle.checked = autoCapture;
+
   try {
-    const resp = await fetch(`${BRIDGE_BASE}/api/ping`);
-    const data = await resp.json();
-    if (data && data.ok) {
-      statusBadge.textContent = `Bağlı (v${data.version})`;
-      statusBadge.className = "badge badge-ok";
-      return true;
+    const resp = await fetch(`${BRIDGE_BASE}/health`);
+    if (resp.ok) {
+      const data = await resp.json();
+      badge.textContent = `Bağlı (v${data.version || "0.1.0"})`;
+      badge.classList.add("online");
+    } else {
+      badge.textContent = "Bağlı Değil";
+      badge.classList.remove("online");
     }
   } catch {
-    // Bağlantı yok
+    badge.textContent = "Bağlı Değil";
+    badge.classList.remove("online");
   }
-  statusBadge.textContent = "Uygulama Kapalı";
-  statusBadge.className = "badge badge-off";
-  return false;
-}
 
-function getActiveTab() {
-  return new Promise((resolve) => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      resolve(tabs && tabs[0] ? tabs[0] : null);
-    });
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) return;
+
+  chrome.runtime.sendMessage({ type: "GET_TAB_STREAMS", tabId: tab.id }, (resp) => {
+    streamList.innerHTML = "";
+    const streams = resp?.streams || [];
+    if (streams.length === 0) {
+      streamList.innerHTML = `<div style="font-size:11px;color:#909296;">Henüz canlı akış algılanmadı. Videoyu oynatmaya başlayın.</div>`;
+      return;
+    }
+
+    for (const s of streams) {
+      if (s.variants && s.variants.length > 0) {
+        for (const v of s.variants) {
+          const btn = document.createElement("button");
+          btn.className = "action-btn";
+          btn.textContent = `⬇ ${v.qualityLabel} (${v.type})`;
+          btn.addEventListener("click", () => {
+            chrome.runtime.sendMessage({
+              type: "SEND_MEDIA_TO_APP",
+              tabId: tab.id,
+              url: v.url,
+              referer: s.referer || tab.url,
+              cookie: s.cookie || "",
+              title: tab.title || ""
+            });
+            window.close();
+          });
+          streamList.appendChild(btn);
+        }
+      }
+
+      const mainBtn = document.createElement("button");
+      mainBtn.className = "action-btn";
+      mainBtn.textContent = `⬇ ${s.label || s.type}`;
+      mainBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({
+          type: "SEND_MEDIA_TO_APP",
+          tabId: tab.id,
+          url: s.url,
+          referer: s.referer || tab.url,
+          cookie: s.cookie || "",
+          title: tab.title || ""
+        });
+        window.close();
+      });
+      streamList.appendChild(mainBtn);
+    }
   });
 }
 
-async function sendCurrentTab(mode) {
-  feedback.textContent = "İstek gönderiliyor...";
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !tab.url.startsWith("http")) {
-    feedback.textContent = "Bu sekmede geçerli bir HTTP/HTTPS adresi yok.";
-    return;
-  }
-
-  try {
-    const resp = await fetch(`${BRIDGE_BASE}/api/capture`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url: tab.url,
-        mode: mode,
-        referer: tab.url,
-        user_agent: navigator.userAgent
-      })
-    });
-    const data = await resp.json();
-    if (resp.ok && data.ok) {
-      feedback.textContent = data.message || "Med Download uygulamasına iletildi.";
-    } else {
-      feedback.textContent = data.error || "İstek işlenemedi.";
-    }
-  } catch {
-    feedback.textContent = "Med Download açık değil. Lütfen önce masaüstü uygulamasını başlatın.";
-  }
-}
-
-chrome.storage.local.get({ autoCapture: true }, (items) => {
-  autoCaptureToggle.checked = Boolean(items.autoCapture);
+document.getElementById("autoToggle").addEventListener("change", async (e) => {
+  await chrome.storage.local.set({ autoCapture: e.target.checked });
 });
 
-autoCaptureToggle.addEventListener("change", () => {
-  chrome.storage.local.set({ autoCapture: autoCaptureToggle.checked });
-  feedback.textContent = autoCaptureToggle.checked
-    ? "Otomatik yakalama açıldı."
-    : "Otomatik yakalama kapatıldı.";
+document.getElementById("analyzePageBtn").addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.url) return;
+  chrome.runtime.sendMessage({
+    type: "SEND_MEDIA_TO_APP",
+    tabId: tab.id,
+    url: tab.url,
+    referer: tab.url,
+    title: tab.title || ""
+  });
+  window.close();
 });
 
-btnAnalyzeMedia.addEventListener("click", () => sendCurrentTab("media"));
-btnDownloadPage.addEventListener("click", () => sendCurrentTab("file"));
-
-checkStatus();
+refreshPopup();

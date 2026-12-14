@@ -1,28 +1,33 @@
 {
   "manifest_version": 3,
   "name": "Med Download - Tarayıcı Yakalayıcı",
-  "version": "0.1.0",
-  "description": "Dosya ve video bağlantılarını yakalayıp Med Download masaüstü uygulamasına aktarır.",
+  "version": "0.2.0",
+  "description": "Video oynatıcıların üzerinde IDM benzeri kalite seçim kutusu gösterir ve indirmeleri Med Download'a aktarır.",
   "permissions": [
-    "contextMenus",
     "downloads",
+    "contextMenus",
     "storage",
-    "activeTab"
+    "activeTab",
+    "tabs",
+    "webRequest",
+    "cookies"
   ],
   "host_permissions": [
-    "http://127.0.0.1:17890/*"
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "Med Download"
-  },
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "med-download@local",
-      "strict_min_version": "121.0"
-    }
   }
 }

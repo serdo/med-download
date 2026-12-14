@@ -1,15 +1,15 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="tr">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8" />
   <title>Med Download</title>
   <style>
     body {
-      font-family: system-ui, -apple-system, sans-serif;
-      width: 320px;
+      width: 310px;
       margin: 0;
-      padding: 14px;
-      background: #1e2024;
+      padding: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #1a1b1e;
       color: #f1f3f5;
       font-size: 13px;
     }
@@ -17,85 +17,94 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
-      padding-bottom: 8px;
-      border-bottom: 1px solid #343a40;
+      margin-bottom: 10px;
     }
     .title {
       font-weight: 700;
-      font-size: 15px;
+      font-size: 14px;
     }
-    .badge {
+    .status {
       padding: 3px 8px;
-      border-radius: 10px;
+      border-radius: 12px;
       font-size: 11px;
       font-weight: 600;
+      background: #c92a2a;
+      color: #fff;
     }
-    .badge-ok {
-      background: #1b4332;
-      color: #74c69d;
+    .status.online {
+      background: #2b8a3e;
     }
-    .badge-off {
-      background: #4a1c1c;
-      color: #ff8787;
-    }
-    .toggle-row {
+    .row {
       display: flex;
+      justify-content: space-between;
       align-items: center;
-      gap: 8px;
-      margin-bottom: 14px;
-      background: #26292e;
-      padding: 8px 10px;
-      border-radius: 6px;
+      padding: 8px 0;
+      border-top: 1px solid #2c2e33;
+      border-bottom: 1px solid #2c2e33;
+      margin-bottom: 10px;
     }
-    button {
+    .section-title {
+      font-size: 11px;
+      color: #909296;
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    .stream-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 10px;
+      max-height: 170px;
+      overflow-y: auto;
+    }
+    button.action-btn {
       width: 100%;
-      padding: 9px 12px;
-      margin-bottom: 8px;
+      padding: 8px 10px;
       border: none;
       border-radius: 6px;
-      font-size: 13px;
+      background: #1c7ed6;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: left;
+    }
+    button.action-btn:hover {
+      background: #1864ab;
+    }
+    button.secondary-btn {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid #373a40;
+      border-radius: 6px;
+      background: #25262b;
+      color: #e9ecef;
       font-weight: 600;
       cursor: pointer;
     }
-    .btn-primary {
-      background: #228be6;
-      color: #ffffff;
+    button.secondary-btn:hover {
+      background: #2c2e33;
     }
-    .btn-primary:hover {
-      background: #1c7ed6;
-    }
-    .btn-secondary {
-      background: #343a40;
-      color: #f1f3f5;
-    }
-    .btn-secondary:hover {
-      background: #495057;
-    }
-    #feedback {
-      margin-top: 6px;
-      font-size: 12px;
-      color: #adb5bd;
-      min-height: 18px;
+    .hint {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #909296;
+      line-height: 1.4;
     }
   </style>
 </head>
 <body>
   <div class="header">
     <span class="title">Med Download</span>
-    <span id="statusBadge" class="badge badge-off">Kontrol ediliyor...</span>
+    <span id="statusBadge" class="status">Bağlı Değil</span>
   </div>
-
-  <label class="toggle-row">
-    <input type="checkbox" id="autoCaptureToggle" checked>
-    <span>Dosyaları otomatik yakala (5 MB+ / arşiv / medya)</span>
-  </label>
-
-  <button id="btnAnalyzeMedia" class="btn-primary">Bu Sayfadaki Videoyu Analiz Et</button>
-  <button id="btnDownloadPage" class="btn-secondary">Sayfa Bağlantısını Dosya Olarak İndir</button>
-
-  <div id="feedback"></div>
-
+  <div class="row">
+    <label for="autoToggle">Otomatik dosya yakalama</label>
+    <input type="checkbox" id="autoToggle" checked />
+  </div>
+  <div class="section-title">Bu Sekmede Yakalanan Videolar</div>
+  <div id="streamList" class="stream-list"></div>
+  <button id="analyzePageBtn" class="secondary-btn">Sayfa Bağlantısını Analiz Et</button>
+  <div class="hint" id="hintText">Video oynatırken oynatıcının sağ üst köşesinde "Bu videoyu indir" kutusu görünür.</div>
   <script src="popup.js"></script>
 </body>
 </html>

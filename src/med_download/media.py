@@ -9,6 +9,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from med_download.config import ConfigManager
+from med_download.bridge import get_captured_headers
 from med_download.tools import locate_tool
 
 DRM_KEYWORDS = ("drm", "widevine", "playready", "fairplay", "protected")
@@ -62,17 +63,23 @@ def _detect_cookie_browsers() -> list[str]:
 
 
 def _build_browser_header_args(url: str) -> list[str]:
-    """Hedef siteye uygun User-Agent ve Referer başlık argümanlarını üretir."""
+    """Tarayıcıdan yakalanan veya varsayılan User-Agent, Referer ve Cookie başlıklarını üretir."""
+    captured = get_captured_headers(url)
     parts = urlsplit(url)
-    referer = f"{parts.scheme}://{parts.netloc}/" if parts.scheme and parts.netloc else url
-    return [
+    fallback_referer = f"{parts.scheme}://{parts.netloc}/" if parts.scheme and parts.netloc else url
+    referer = captured.get("Referer") or fallback_referer
+    user_agent = captured.get("User-Agent") or DEFAULT_USER_AGENT
+    args = [
         "--user-agent",
-        DEFAULT_USER_AGENT,
+        user_agent,
         "--add-header",
         f"Referer:{referer}",
         "--add-header",
         "Accept-Language:tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
     ]
+    if captured.get("Cookie"):
+        args.extend(["--add-header", f"Cookie:{captured['Cookie']}"])
+    return args
 
 
 def _format_size(size_bytes: int | None) -> str:
