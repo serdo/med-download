@@ -6,11 +6,19 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from med_download.config import ConfigManager
 from med_download.tools import locate_tool
 
 DRM_KEYWORDS = ("drm", "widevine", "playready", "fairplay", "protected")
+AUTH_RETRY_KEYWORDS = ("403", "forbidden", "sign in", "cookies", "bot", "captcha", "429", "unauthorized")
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_WORKING_BROWSER_CACHE: dict[str, str] = {}
 
 
 class MediaError(RuntimeError):
@@ -39,6 +47,32 @@ class MediaInfo:
     duration_seconds: int | None
     is_live: bool
     formats: list[MediaFormatOption]
+
+
+def _detect_cookie_browsers() -> list[str]:
+    """Sistemde profili bulunan tarayıcıları öncelik sırasıyla döndürür."""
+    home = Path.home()
+    candidates = [
+        ("brave", home / ".config" / "BraveSoftware" / "Brave-Browser"),
+        ("chrome", home / ".config" / "google-chrome"),
+        ("chromium", home / ".config" / "chromium"),
+        ("firefox", home / ".mozilla" / "firefox"),
+    ]
+    return [name for name, profile_dir in candidates if profile_dir.is_dir()]
+
+
+def _build_browser_header_args(url: str) -> list[str]:
+    """Hedef siteye uygun User-Agent ve Referer başlık argümanlarını üretir."""
+    parts = urlsplit(url)
+    referer = f"{parts.scheme}://{parts.netloc}/" if parts.scheme and parts.netloc else url
+    return [
+        "--user-agent",
+        DEFAULT_USER_AGENT,
+        "--add-header",
+        f"Referer:{referer}",
+        "--add-header",
+        "Accept-Language:tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    ]
 
 
 def _format_size(size_bytes: int | None) -> str:
@@ -98,7 +132,6 @@ def build_format_options(info: dict[str, Any]) -> list[MediaFormatOption]:
             if size > best_audio_size:
                 best_audio_size = size
 
-    # Çözünürlük (height) bazında en iyi akışı seç
     by_height: dict[int, dict[str, Any]] = {}
     for f in raw_formats:
         vcodec = f.get("vcodec") or "none"
@@ -128,7 +161,6 @@ def build_format_options(info: dict[str, Any]) -> list[MediaFormatOption]:
         total_size = (raw_size + (0 if has_embedded_audio else best_audio_size)) or None
         ext = "mp4" if not has_embedded_audio else str(f.get("ext") or "mp4")
 
-        # Ses yoksa en iyi sesle birleştirilecek yt-dlp seçicisi oluştur
         if has_embedded_audio:
             selector = f"bestvideo[height={height}]+bestaudio/best[height={height}]/best[height<={height}]"
             requires_merge = True
@@ -156,7 +188,6 @@ def build_format_options(info: dict[str, Any]) -> list[MediaFormatOption]:
             )
         )
 
-    # Doğrudan tek parça (birleştirme gerektirmeyen) en iyi akış varsa ekle
     progressive = [
         f
         for f in raw_formats
@@ -180,7 +211,6 @@ def build_format_options(info: dict[str, Any]) -> list[MediaFormatOption]:
             )
         )
 
-    # Sadece ses seçeneği ekle
     if best_audio_size > 0 or any((f.get("acodec") or "none") != "none" for f in raw_formats):
         audio_size = best_audio_size or None
         options.append(
@@ -202,44 +232,79 @@ def build_format_options(info: dict[str, Any]) -> list[MediaFormatOption]:
 
 
 def analyze_url(url: str, timeout: int = 30) -> MediaInfo:
-    """Verilen URL'yi yt-dlp ile analiz eder ve Türkçe MediaInfo döner."""
+    """Verilen URL'yi yt-dlp ile analiz eder; 403 durumunda tarayıcı çerezlerini dener."""
     yt_dlp = locate_tool("yt-dlp")
     if not yt_dlp.found or not yt_dlp.path:
         raise MediaError("yt-dlp bulunamadı. Lütfen aracı kurun veya güncelleyin.")
 
-    cmd = [
-        yt_dlp.path,
-        "--dump-single-json",
-        "--no-warnings",
-        "--no-playlist",
-        url,
-    ]
+    netloc = urlsplit(url).netloc
+    cached_browser = _WORKING_BROWSER_CACHE.get(netloc)
+    detected_browsers = _detect_cookie_browsers()
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise MediaError("Bağlantı analizi zaman aşımına uğradı.") from exc
-    except OSError as exc:
-        raise MediaError(f"yt-dlp çalıştırılamadı: {exc}") from exc
+    if cached_browser:
+        cookie_candidates: list[str | None] = [cached_browser, None]
+    else:
+        cookie_candidates = [None, *detected_browsers]
 
-    if proc.returncode != 0:
-        err_lower = (proc.stderr or "").lower()
+    header_args = _build_browser_header_args(url)
+    stdout_text = ""
+    last_stderr = ""
+
+    for browser in cookie_candidates:
+        cmd = [
+            yt_dlp.path,
+            "--dump-single-json",
+            "--no-warnings",
+            "--no-playlist",
+            *header_args,
+        ]
+        if browser:
+            cmd.extend(["--cookies-from-browser", browser])
+        cmd.append(url)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise MediaError("Bağlantı analizi zaman aşımına uğradı.") from exc
+        except OSError as exc:
+            raise MediaError(f"yt-dlp çalıştırılamadı: {exc}") from exc
+
+        if proc.returncode == 0:
+            stdout_text = proc.stdout
+            if browser and netloc:
+                _WORKING_BROWSER_CACHE[netloc] = browser
+            break
+
+        last_stderr = proc.stderr or ""
+        err_lower = last_stderr.lower()
         if any(k in err_lower for k in DRM_KEYWORDS):
             raise MediaError(
                 "Bu yayın DRM (dijital telif koruması) ile korunmaktadır. "
                 "Med Download yalnızca açık ve yakalanabilir akışları indirebilir."
             )
-        clean_err = (proc.stderr or "Bilinmeyen analiz hatası").strip().splitlines()[-1]
+
+        if browser is None and not any(k in err_lower for k in AUTH_RETRY_KEYWORDS):
+            break
+    else:
+        stdout_text = ""
+
+    if not stdout_text:
+        clean_err = (last_stderr or "Bilinmeyen analiz hatası").strip().splitlines()[-1]
+        if "403" in clean_err or "forbidden" in clean_err.lower():
+            raise MediaError(
+                f"Site erişimi engelledi (HTTP 403 Forbidden). Önce 'yt-dlp Güncelle' düğmesini çalıştırın "
+                f"veya sayfayı Brave/Firefox'ta açıp oturum doğrulamasını tamamladıktan sonra tekrar deneyin.\n({clean_err})"
+            )
         raise MediaError(f"Bağlantı çözümlenemedi: {clean_err}")
 
     try:
-        info = json.loads(proc.stdout)
+        info = json.loads(stdout_text)
     except json.JSONDecodeError as exc:
         raise MediaError("Medya bilgisi okunamadı (geçersiz JSON çıktısı).") from exc
 
@@ -256,31 +321,21 @@ def analyze_url(url: str, timeout: int = 30) -> MediaInfo:
     )
 
 
-def download_media(
+def _run_ytdlp_download(
+    yt_dlp_path: str,
+    ffmpeg_path: str | None,
     url: str,
     format_selector: str,
-    download_dir: str | None = None,
-    audio_only: bool = False,
-    on_progress: Callable[[float, str], None] | None = None,
-) -> Path:
-    """Seçilen kalitedeki video/ses akışını indirir ve gerekirse FFmpeg ile birleştirir."""
-    yt_dlp = locate_tool("yt-dlp")
-    ffmpeg = locate_tool("ffmpeg")
-    if not yt_dlp.found or not yt_dlp.path:
-        raise MediaError("yt-dlp bulunamadı.")
-
-    cfg = ConfigManager().load()
-    target_dir = Path(download_dir or cfg.download_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    output_template = str(target_dir / "%(title)s [%(height)sp].%(ext)s")
-    if audio_only:
-        output_template = str(target_dir / "%(title)s [Ses].%(ext)s")
-
+    output_template: str,
+    audio_only: bool,
+    cookie_browser: str | None,
+    on_progress: Callable[[float, str], None] | None,
+) -> tuple[int, Path | None, str]:
     cmd = [
-        yt_dlp.path,
+        yt_dlp_path,
         "--newline",
         "--no-playlist",
+        *_build_browser_header_args(url),
         "-f",
         format_selector,
         "-o",
@@ -289,8 +344,11 @@ def download_media(
         "after_move:FILEPATH:%(filepath)s",
     ]
 
-    if ffmpeg.found and ffmpeg.path:
-        cmd.extend(["--ffmpeg-location", ffmpeg.path])
+    if cookie_browser:
+        cmd.extend(["--cookies-from-browser", cookie_browser])
+
+    if ffmpeg_path:
+        cmd.extend(["--ffmpeg-location", ffmpeg_path])
 
     if audio_only:
         cmd.extend(["-x", "--audio-format", "m4a"])
@@ -336,12 +394,60 @@ def download_media(
             on_progress(pct, f"Akış indiriliyor... %{pct:.1f}")
 
     code = proc.wait()
-    if code != 0:
-        if any(k in last_line.lower() for k in DRM_KEYWORDS):
+    return code, final_path, last_line
+
+
+def download_media(
+    url: str,
+    format_selector: str,
+    download_dir: str | None = None,
+    audio_only: bool = False,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> Path:
+    """Seçilen kalitedeki video/ses akışını indirir ve gerekirse FFmpeg ile birleştirir."""
+    yt_dlp = locate_tool("yt-dlp")
+    ffmpeg = locate_tool("ffmpeg")
+    if not yt_dlp.found or not yt_dlp.path:
+        raise MediaError("yt-dlp bulunamadı.")
+
+    cfg = ConfigManager().load()
+    target_dir = Path(download_dir or cfg.download_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    output_template = str(target_dir / "%(title)s [%(height)sp].%(ext)s")
+    if audio_only:
+        output_template = str(target_dir / "%(title)s [Ses].%(ext)s")
+
+    netloc = urlsplit(url).netloc
+    cached_browser = _WORKING_BROWSER_CACHE.get(netloc)
+    if cached_browser:
+        cookie_candidates: list[str | None] = [cached_browser, None]
+    else:
+        cookie_candidates = [None, *_detect_cookie_browsers()]
+
+    last_line = ""
+    for browser in cookie_candidates:
+        code, final_path, last_line = _run_ytdlp_download(
+            yt_dlp_path=yt_dlp.path,
+            ffmpeg_path=ffmpeg.path if ffmpeg.found else None,
+            url=url,
+            format_selector=format_selector,
+            output_template=output_template,
+            audio_only=audio_only,
+            cookie_browser=browser,
+            on_progress=on_progress,
+        )
+        if code == 0:
+            if browser and netloc:
+                _WORKING_BROWSER_CACHE[netloc] = browser
+            if final_path and final_path.exists():
+                return final_path
+            raise MediaError("İndirme tamamlandı ancak çıktı dosyası doğrulanamadı.")
+
+        err_lower = last_line.lower()
+        if any(k in err_lower for k in DRM_KEYWORDS):
             raise MediaError("DRM korumalı yayın indirilemez.")
-        raise MediaError(f"Medya indirme hatası: {last_line}")
+        if browser is None and not any(k in err_lower for k in AUTH_RETRY_KEYWORDS):
+            break
 
-    if final_path and final_path.exists():
-        return final_path
-
-    raise MediaError("İndirme tamamlandı ancak çıktı dosyası doğrulanamadı.")
+    raise MediaError(f"Medya indirme hatası: {last_line}")
