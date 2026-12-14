@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -42,6 +43,7 @@ from PySide6.QtWidgets import (
 from med_download import __app_name__, __version__
 from med_download.bridge import BrowserBridgeServer, CaptureRequest
 from med_download.config import AppConfig, ConfigManager
+from med_download.i18n import tr, translate_status_text
 from med_download.icon import (
     build_app_icon,
     install_desktop_icon_and_entry,
@@ -862,11 +864,20 @@ class SettingsDialog(QDialog):
         self.config_manager = config_manager
         self.config: AppConfig = config_manager.load()
 
-        self.setWindowTitle("Ayarlar - Med Download")
+        lang = getattr(self.config, "language", "tr")
+        self.setWindowTitle(tr(lang, "settings_title"))
         self.setMinimumWidth(480)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
+
+        self.lang_combo = QComboBox()
+        self.lang_combo.addItem("Türkçe (TR)", "tr")
+        self.lang_combo.addItem("Kurdî - Kurmancî (KU)", "ku")
+        idx = self.lang_combo.findData(lang)
+        if idx >= 0:
+            self.lang_combo.setCurrentIndex(idx)
+        form.addRow(tr(lang, "settings_lang"), self.lang_combo)
 
         dir_box = QHBoxLayout()
         self.dir_edit = QLineEdit(self.config.download_dir)
@@ -928,6 +939,7 @@ class SettingsDialog(QDialog):
         self.config.connections_per_file = self.connections_spin.value()
         self.config.max_download_speed_kbps = self.speed_spin.value()
         self.config.show_extension_prompt_on_start = self.prompt_ext_checkbox.isChecked()
+        self.config.language = str(self.lang_combo.currentData() or "tr")
         self.config_manager.save(self.config)
 
         autostart_dir = Path.home() / ".config" / "autostart"
@@ -954,6 +966,7 @@ class MainWindow(QMainWindow):
         self._items_by_id: dict[int, DownloadItemView] = {}
         self._current_category: str = "all"
         self._search_query: str = ""
+        self._lang: str = getattr(self.config_manager.load(), "language", "tr")
 
         self._bridge_emitter = BridgeSignalEmitter(self)
         self._bridge_emitter.capture_received.connect(self._on_browser_capture)
@@ -966,6 +979,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon)
 
         self._build_ui()
+        self._apply_language()
         self._setup_tray(app_icon)
 
         try:
@@ -1036,7 +1050,13 @@ class MainWindow(QMainWindow):
         self.signature_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(INSTAGRAM_URL)))
         side_layout.addWidget(self.signature_btn)
 
-        cat_header = QLabel("KATEGORİLER")
+        self.lang_btn = QPushButton(tr(self._lang, "lang_switch_btn"))
+        self.lang_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lang_btn.clicked.connect(self._toggle_language)
+        side_layout.addWidget(self.lang_btn)
+
+        self.cat_header = QLabel(tr(self._lang, "categories"))
+        cat_header = self.cat_header
         cat_header.setObjectName("sidebarSectionTitle")
         side_layout.addWidget(cat_header)
 
@@ -1188,6 +1208,44 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
 
+
+    def _toggle_language(self) -> None:
+        self._lang = "ku" if self._lang == "tr" else "tr"
+        cfg = self.config_manager.load()
+        cfg.language = self._lang
+        self.config_manager.save(cfg)
+        self._apply_language()
+
+    def _apply_language(self) -> None:
+        L = self._lang
+        self.lang_btn.setText(tr(L, "lang_switch_btn"))
+        self.cat_header.setText(tr(L, "categories"))
+        self.url_input.setPlaceholderText(tr(L, "url_placeholder"))
+        self.search_input.setPlaceholderText(tr(L, "search_placeholder"))
+        self.btn_paste_url.setText(tr(L, "btn_paste"))
+        self.btn_analyze_media.setText(tr(L, "btn_analyze"))
+        self.btn_download_file.setText(tr(L, "btn_download_file"))
+        self.btn_pause.setText(tr(L, "btn_pause"))
+        self.btn_resume.setText(tr(L, "btn_resume"))
+        self.btn_remove.setText(tr(L, "btn_remove"))
+        self.btn_clear_done.setText(tr(L, "btn_clear_done"))
+        self.btn_open_folder.setText(tr(L, "btn_open_folder"))
+        self.btn_extension.setText(tr(L, "btn_extensions"))
+        self.btn_update_ytdlp.setText(tr(L, "btn_update_ytdlp"))
+        self.btn_settings.setText(tr(L, "btn_settings"))
+        self.btn_tray.setText(tr(L, "btn_tray"))
+        self.table.setHorizontalHeaderLabels([
+            tr(L, "col_name"),
+            tr(L, "col_status"),
+            tr(L, "col_progress"),
+            tr(L, "col_size"),
+            tr(L, "col_speed"),
+            tr(L, "col_eta"),
+        ])
+        cat_title = tr(L, f"cat_{self._current_category}")
+        self.active_cat_label.setText(tr(L, "cat_prefix", name=cat_title))
+        self.refresh_downloads()
+
     def _paste_from_clipboard(self) -> None:
         text = (QApplication.clipboard().text() or "").strip()
         if text:
@@ -1202,8 +1260,8 @@ class MainWindow(QMainWindow):
         if not current:
             return
         self._current_category = str(current.data(Qt.ItemDataRole.UserRole) or "all")
-        cat_title = next((lbl for k, lbl, _ in CATEGORIES if k == self._current_category), "Tümü")
-        self.active_cat_label.setText(f"Kategori: {cat_title}")
+        cat_title = tr(self._lang, f"cat_{self._current_category}")
+        self.active_cat_label.setText(tr(self._lang, "cat_prefix", name=cat_title))
         self.refresh_downloads()
 
     def _show_table_context_menu(self, pos) -> None:
@@ -1328,11 +1386,12 @@ class MainWindow(QMainWindow):
         all_items = self.manager.sync_and_list()
         self._items_by_id = {item.id: item for item in all_items}
 
-        for idx, (key, label, symbol) in enumerate(CATEGORIES):
+        for idx, (key, _label, symbol) in enumerate(CATEGORIES):
             count = sum(1 for it in all_items if _matches_category(it, key))
+            loc_label = tr(self._lang, f"cat_{key}")
             list_item = self.category_list.item(idx)
             if list_item:
-                list_item.setText(f"{symbol}   {label} ({count})")
+                list_item.setText(f"{symbol}   {loc_label} ({count})")
 
         filtered_items = [
             it
@@ -1359,9 +1418,10 @@ class MainWindow(QMainWindow):
             name_font.setBold(True)
             name_cell.setFont(name_font)
 
-            status_text = item.status_tr
+            status_text = translate_status_text(self._lang, item.status_tr)
             if item.status == "error" and item.error_message:
-                status_text = f"Hata: {item.error_message[:40]}"
+                err_prefix = "Çewtî" if self._lang == "ku" else "Hata"
+                status_text = f"{err_prefix}: {item.error_message[:40]}"
 
             status_cell = QTableWidgetItem(status_text)
             if item.status == "complete":
@@ -1541,9 +1601,11 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.config_manager, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             cfg = self.config_manager.load()
+            self._lang = getattr(cfg, "language", "tr")
+            self._apply_language()
             if self.manager.engine.is_running:
                 self.manager.engine.set_global_speed_limit(cfg.max_download_speed_kbps)
-            self.status_bar.showMessage("Ayarlar kaydedildi.")
+            self.status_bar.showMessage(tr(self._lang, "status_saved"))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.refresh_timer.stop()
