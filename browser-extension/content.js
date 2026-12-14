@@ -5,6 +5,7 @@
   let detectedStreams = [];
   let activeVideo = null;
   let dismissedForPage = false;
+  let lastPageUrl = window.location.href;
 
   // Shadow DOM ile sayfa CSS'inden bağımsız yüzen IDM kutucuğu
   const host = document.createElement("div");
@@ -189,7 +190,7 @@
         list.push({
           url: raw,
           type: /\.m3u8/i.test(raw) ? "HLS" : "MP4",
-          label: /\.m3u8/i.test(raw) ? "HLS Video Akışı" : "Doğrudan Video (MP4)",
+          label: "MP4 Video (Tüm Kaliteler)",
           variants: []
         });
       }
@@ -209,48 +210,83 @@
     return merged;
   }
 
+  const NATIVE_PLATFORM_RE = /(^|\.)(youtube\.com|youtu\.be|instagram\.com|x\.com|twitter\.com|dailymotion\.com|dai\.ly|tiktok\.com|facebook\.com|fb\.watch|vimeo\.com|twitch\.tv|reddit\.com)$/i;
+
+  function isNativePlatformPage() {
+    return NATIVE_PLATFORM_RE.test(window.location.hostname || "");
+  }
+
   function buildQualityItems() {
+    if (isNativePlatformPage()) {
+      return [{
+        label: "Tüm Kaliteleri Analiz Et ve İndir",
+        tag: "HD",
+        url: window.location.href,
+        referer: window.location.href,
+        cookie: ""
+      }];
+    }
+
     const candidates = getMergedCandidates();
-    const items = [];
+    const resolvedItems = [];
+    const fallbackItems = [];
+    const seenLabels = new Set();
 
     for (const stream of candidates) {
       if (stream.variants && stream.variants.length > 0) {
         for (const v of stream.variants) {
-          items.push({
-            label: `${v.qualityLabel} Video`,
-            tag: v.type || "HLS",
+          const lbl = v.qualityLabel || "MP4 Video";
+          if (seenLabels.has(lbl)) continue;
+          seenLabels.add(lbl);
+          resolvedItems.push({
+            label: lbl,
+            tag: v.type || "MP4",
             url: v.url,
             referer: stream.referer || window.location.href,
             cookie: stream.cookie || ""
           });
         }
+      } else {
+        const lbl = stream.label || "MP4 Video (Kalite Seç)";
+        fallbackItems.push({
+          label: lbl,
+          tag: "MP4",
+          url: stream.url,
+          referer: stream.referer || window.location.href,
+          cookie: stream.cookie || ""
+        });
       }
-      items.push({
-        label: stream.label || `${stream.type} Akışı (Tüm Kaliteler)`,
-        tag: stream.type || "VIDEO",
-        url: stream.url,
-        referer: stream.referer || window.location.href,
-        cookie: stream.cookie || ""
-      });
     }
 
-    if (items.length === 0) {
-      items.push({
-        label: "Sayfa Videosunu Analiz Et",
-        tag: "SAYFA",
-        url: window.location.href,
-        referer: window.location.href,
-        cookie: ""
-      });
+    if (resolvedItems.length > 0) {
+      return resolvedItems;
     }
-    return items;
+
+    const uniqueFallback = [];
+    for (const item of fallbackItems) {
+      if (seenLabels.has(item.label)) continue;
+      seenLabels.add(item.label);
+      uniqueFallback.push(item);
+    }
+
+    if (uniqueFallback.length > 0) {
+      return uniqueFallback;
+    }
+
+    return [{
+      label: "Sayfa Videosunu Analiz Et",
+      tag: "SAYFA",
+      url: window.location.href,
+      referer: window.location.href,
+      cookie: ""
+    }];
   }
 
   function refreshMenuAndBadge() {
     const items = buildQualityItems();
     const first = items[0];
     if (first) {
-      badgeEl.textContent = first.label.match(/\d+p/)?.[0] || first.tag || "VIDEO";
+      badgeEl.textContent = first.label.match(/\d+p/)?.[0] || "MP4";
     }
 
     menuEl.innerHTML = `<div class="med-menu-header">İndirilecek Video Kalitesini Seçin</div>`;
@@ -328,6 +364,11 @@
   }
 
   function updateOverlayPosition() {
+    if (window.location.href !== lastPageUrl) {
+      lastPageUrl = window.location.href;
+      dismissedForPage = false;
+      refreshMenuAndBadge();
+    }
     if (dismissedForPage) {
       host.style.display = "none";
       return;

@@ -55,6 +55,18 @@ def locate_tool(name: str) -> ToolStatus:
             message=f"{name} yerel dizinde bulundu.",
         )
 
+    user_local_bin = Path.home() / ".local" / "bin" / name
+    if user_local_bin.is_file() and os.access(user_local_bin, os.X_OK):
+        version = _read_first_line(user_local_bin, TOOL_VERSION_ARGS.get(name, ["--version"]))
+        return ToolStatus(
+            name=name,
+            found=True,
+            path=str(user_local_bin),
+            version=version,
+            source="yerel",
+            message=f"{name} ~/.local/bin içinde bulundu.",
+        )
+
     system_path = shutil.which(name)
     if system_path:
         binary = Path(system_path)

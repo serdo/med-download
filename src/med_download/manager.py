@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,7 +8,14 @@ from urllib.parse import unquote, urlparse
 
 from med_download.config import ConfigManager
 from med_download.engine import Aria2Engine, EngineError
-from med_download.media import MediaError, MediaInfo, analyze_url, download_media
+from med_download.media import (
+    MediaError,
+    MediaInfo,
+    analyze_url,
+    cancel_media_job,
+    cleanup_media_artifacts,
+    download_media,
+)
 from med_download.storage import DownloadRecord, DownloadStorage
 
 
@@ -54,6 +62,8 @@ class DownloadManager:
         self._lock = threading.Lock()
         self._live_metrics: dict[int, tuple[int, int | None, int]] = {}
         self.storage.mark_interrupted_as_paused()
+        cfg = self.config_manager.load()
+        shutil.rmtree(Path(cfg.download_dir) / '.med-tmp', ignore_errors=True)
 
     def start(self) -> None:
         """Arka plan indirme motorunu başlatır."""
@@ -200,6 +210,10 @@ class DownloadManager:
                 audio_only=audio_only,
                 on_progress=on_progress,
             )
+            current = self.storage.get_record(record_id)
+            if not current or current.status == "removed":
+                final_path.unlink(missing_ok=True)
+                return
             size = final_path.stat().st_size if final_path.is_file() else 0
             self.storage.update_progress(
                 record_id=record_id,
@@ -211,7 +225,7 @@ class DownloadManager:
                 filepath=str(final_path),
                 filename=final_path.name,
             )
-        except MediaError as exc:
+        except Exception as exc:
             self.storage.update_progress(
                 record_id=record_id,
                 status="error",
@@ -315,20 +329,25 @@ class DownloadManager:
         )
 
     def remove(self, record_id: int, delete_files: bool = False) -> None:
-        """İndirme görevini listeden (ve istenirse diskten) siler."""
+        """İndirme görevini listeden siler, aktif süreci durdurur ve yarım parçaları temizler."""
         record = self.storage.get_record(record_id)
         if not record:
             return
+        if record.media_type == "media":
+            cancel_media_job(record_id)
         if record.aria2_gid and self.engine.is_running:
             try:
-                self.engine.remove(record.aria2_gid, delete_files=delete_files)
+                self.engine.remove(record.aria2_gid, delete_files=(delete_files or record.status != "complete"))
             except EngineError:
                 pass
-        elif delete_files and record.filepath:
+        if record.filepath:
             target = Path(record.filepath)
-            for candidate in (target, Path(f"{record.filepath}.aria2")):
-                if candidate.is_file():
-                    candidate.unlink(missing_ok=True)
+            cleanup_media_artifacts(
+                target_dir=target.parent,
+                title_hint=target.stem,
+                filepath_hint=record.filepath,
+                delete_completed=(delete_files or record.status != "complete"),
+            )
 
         with self._lock:
             self._live_metrics.pop(record_id, None)

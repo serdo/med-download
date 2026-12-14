@@ -3,11 +3,13 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import threading
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -29,7 +32,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QStatusBar,
-    QStyle,
     QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
@@ -40,42 +42,375 @@ from PySide6.QtWidgets import (
 from med_download import __app_name__, __version__
 from med_download.bridge import BrowserBridgeServer, CaptureRequest
 from med_download.config import AppConfig, ConfigManager
+from med_download.icon import (
+    build_app_icon,
+    install_desktop_icon_and_entry,
+    render_instagram_icon,
+    render_med_icon_pixmap,
+    sync_browser_extension_icons,
+)
 from med_download.manager import DownloadItemView, DownloadManager, ManagerError
 from med_download.media import MediaFormatOption, MediaInfo
 from med_download.tools import locate_tool
 from med_download.updater import UpdaterError, update_ytdlp
 
+INSTAGRAM_HANDLE = "@serdarname0"
+INSTAGRAM_URL = "https://www.instagram.com/serdarname0"
+
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".m4v", ".ts", ".3gp", ".ogv"}
+AUDIO_EXTS = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".aac", ".opus", ".wma"}
+PROGRAM_EXTS = {
+    ".deb", ".rpm", ".appimage", ".exe", ".msi", ".apk", ".dmg", ".pkg",
+    ".iso", ".img", ".bin", ".run", ".sh", ".snap", ".flatpak",
+}
+DOC_EXTS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".csv", ".md", ".epub", ".odt", ".ods", ".rtf",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2",
+}
+
+CATEGORIES: list[tuple[str, str, str]] = [
+    ("all", "Tümü", "◈"),
+    ("video", "Video", "▶"),
+    ("music", "Müzik", "♪"),
+    ("docs", "Belgelerim", "▤"),
+    ("programs", "Programlar", "⚙"),
+    ("completed", "Tamamlananlar", "✓"),
+]
+
+DARK_STYLESHEET = """
+QMainWindow, QDialog, QWidget {
+    background-color: #0f1117;
+    color: #e6edf3;
+    font-family: 'Segoe UI', 'Noto Sans', 'Ubuntu', sans-serif;
+    font-size: 13px;
+}
+QFrame#sidebar {
+    background-color: #161922;
+    border-right: 1px solid #252a37;
+}
+QFrame#brandCard {
+    background-color: #1c212e;
+    border: 1px solid #2a3142;
+    border-radius: 10px;
+}
+QLabel#brandTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #fbbf24;
+    background: transparent;
+}
+QLabel#brandSub {
+    font-size: 11px;
+    color: #8b949e;
+    background: transparent;
+}
+QPushButton#signatureBtn {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2a1832, stop:1 #1e2436);
+    color: #f9a8d4;
+    border: 1px solid #831843;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#signatureBtn:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #500724, stop:1 #311042);
+    color: #fbcfe8;
+    border-color: #ec4899;
+}
+QLabel#sidebarSectionTitle {
+    font-size: 11px;
+    font-weight: 700;
+    color: #6e7681;
+    padding-left: 6px;
+    background: transparent;
+}
+QListWidget#categoryList {
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+QListWidget#categoryList::item {
+    color: #c9d1d9;
+    padding: 9px 12px;
+    margin: 2px 0px;
+    border-radius: 8px;
+    font-weight: 500;
+}
+QListWidget#categoryList::item:hover {
+    background-color: #212634;
+    color: #ffffff;
+}
+QListWidget#categoryList::item:selected {
+    background-color: #1f3a60;
+    color: #ffffff;
+    border-left: 3px solid #fbbf24;
+    font-weight: 700;
+}
+QFrame#bridgeCard, QFrame#browserRowCard {
+    background-color: #131720;
+    border: 1px solid #252a37;
+    border-radius: 8px;
+}
+QLineEdit {
+    background-color: #161922;
+    color: #f0f6fc;
+    border: 1px solid #2d3343;
+    border-radius: 8px;
+    padding: 8px 12px;
+    selection-background-color: #2563eb;
+}
+QLineEdit:focus {
+    border: 1px solid #3b82f6;
+    background-color: #1a1f2b;
+}
+QPushButton {
+    background-color: #1e2330;
+    color: #e6edf3;
+    border: 1px solid #2e3546;
+    border-radius: 8px;
+    padding: 7px 13px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #283042;
+    border-color: #3e485f;
+}
+QPushButton:pressed {
+    background-color: #171b26;
+}
+QPushButton:disabled {
+    background-color: #14171f;
+    color: #555d6e;
+    border-color: #202430;
+}
+QPushButton#primaryBtn {
+    background-color: #2563eb;
+    color: #ffffff;
+    border: 1px solid #3b82f6;
+}
+QPushButton#primaryBtn:hover {
+    background-color: #1d4ed8;
+}
+QPushButton#successBtn {
+    background-color: #15803d;
+    color: #ffffff;
+    border: 1px solid #22c55e;
+}
+QPushButton#successBtn:hover {
+    background-color: #166534;
+}
+QPushButton#accentBtn {
+    background-color: #b45309;
+    color: #fef3c7;
+    border: 1px solid #d97706;
+}
+QPushButton#accentBtn:hover {
+    background-color: #92400e;
+}
+QPushButton#dangerBtn:hover {
+    background-color: #7f1d1d;
+    border-color: #ef4444;
+    color: #fecaca;
+}
+QTableWidget {
+    background-color: #13161f;
+    alternate-background-color: #171b26;
+    color: #e6edf3;
+    gridline-color: #212634;
+    border: 1px solid #252a37;
+    border-radius: 10px;
+    selection-background-color: #1e3a5f;
+    selection-color: #ffffff;
+    outline: none;
+}
+QTableWidget::item {
+    padding: 6px 8px;
+    border-bottom: 1px solid #1d2230;
+}
+QHeaderView::section {
+    background-color: #181c27;
+    color: #9ba3b0;
+    padding: 8px 10px;
+    border: none;
+    border-bottom: 1px solid #2a3142;
+    border-right: 1px solid #212634;
+    font-weight: 700;
+    font-size: 12px;
+}
+QListWidget {
+    background-color: #161922;
+    color: #e6edf3;
+    border: 1px solid #2a3142;
+    border-radius: 8px;
+    padding: 4px;
+}
+QListWidget::item {
+    padding: 8px 10px;
+    border-radius: 6px;
+}
+QListWidget::item:selected {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+QGroupBox {
+    border: 1px solid #282e3d;
+    border-radius: 8px;
+    margin-top: 10px;
+    padding-top: 12px;
+    font-weight: 700;
+    color: #fbbf24;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 5px;
+}
+QSpinBox {
+    background-color: #161922;
+    color: #f0f6fc;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+    background-color: #252c3d;
+    border-left: 1px solid #334155;
+    width: 20px;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+    background-color: #3b82f6;
+}
+QCheckBox {
+    spacing: 8px;
+    color: #e6edf3;
+    padding: 4px 0px;
+}
+QCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1px solid #475569;
+    background-color: #161922;
+}
+QCheckBox::indicator:hover {
+    border-color: #60a5fa;
+}
+QCheckBox::indicator:checked {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+}
+QStatusBar {
+    background-color: #12151d;
+    color: #8b949e;
+    border-top: 1px solid #222736;
+    font-size: 12px;
+}
+QMenu {
+    background-color: #181c27;
+    color: #e6edf3;
+    border: 1px solid #2d3343;
+    border-radius: 6px;
+}
+QMenu::item:selected {
+    background-color: #2563eb;
+}
+QScrollBar:vertical {
+    background: #12151d;
+    width: 10px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical {
+    background: #2e3546;
+    min-height: 24px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #47526b;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+"""
+
 
 @dataclass(frozen=True)
-class DetectedBrowser:
+class BrowserSpec:
+    key: str
     name: str
-    binary: str
+    subtitle: str
+    binaries: tuple[str, ...]
     extensions_url: str
     is_firefox: bool = False
 
 
-def _detect_installed_browsers() -> list[DetectedBrowser]:
-    candidates = [
-        ("Brave", ("brave-browser", "brave"), "brave://extensions", False),
-        ("Google Chrome", ("google-chrome", "google-chrome-stable"), "chrome://extensions", False),
-        ("Chromium", ("chromium", "chromium-browser"), "chrome://extensions", False),
-        ("Firefox", ("firefox", "firefox-esr"), "about:debugging#/runtime/this-firefox", True),
-    ]
-    found: list[DetectedBrowser] = []
-    for name, binaries, ext_url, is_ff in candidates:
-        for cmd in binaries:
-            resolved = shutil.which(cmd)
-            if resolved:
-                found.append(
-                    DetectedBrowser(
-                        name=name,
-                        binary=resolved,
-                        extensions_url=ext_url,
-                        is_firefox=is_ff,
-                    )
-                )
-                break
-    return found
+TARGET_BROWSERS: tuple[BrowserSpec, ...] = (
+    BrowserSpec(
+        key="brave",
+        name="Brave Browser",
+        subtitle="Manifest V3 • Otomatik yükleme & uzantı sayfası",
+        binaries=("brave-browser", "brave"),
+        extensions_url="brave://extensions",
+        is_firefox=False,
+    ),
+    BrowserSpec(
+        key="chrome",
+        name="Google Chrome",
+        subtitle="Manifest V3 • Otomatik yükleme & uzantı sayfası",
+        binaries=("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+        extensions_url="chrome://extensions",
+        is_firefox=False,
+    ),
+    BrowserSpec(
+        key="firefox",
+        name="Mozilla Firefox",
+        subtitle="WebExtension • Hata ayıklama & eklenti yöneticisi",
+        binaries=("firefox", "firefox-esr"),
+        extensions_url="about:debugging#/runtime/this-firefox",
+        is_firefox=True,
+    ),
+)
+
+
+EXTRA_BROWSER_PATHS: dict[str, tuple[str, ...]] = {
+    "brave": (
+        "/usr/bin/brave-browser",
+        "/usr/bin/brave-browser-stable",
+        "/opt/brave.com/brave/brave-browser",
+        "/var/lib/flatpak/exports/bin/com.brave.Browser",
+    ),
+    "chrome": (
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/opt/google/chrome/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ),
+    "firefox": (
+        "/usr/bin/firefox",
+        "/usr/lib/firefox/firefox",
+        "/usr/bin/firefox-esr",
+    ),
+}
+
+
+def _resolve_browser_binary(spec: BrowserSpec) -> str | None:
+    candidates = [shutil.which(cmd) for cmd in spec.binaries] + list(EXTRA_BROWSER_PATHS.get(spec.key, ()))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        p = Path(candidate)
+        if not p.exists():
+            continue
+        # Ubuntu/Mint'in sahte snap yönlendirme betiğini ele
+        try:
+            if p.stat().st_size < 4096 and "snap" in p.read_text(encoding="utf-8", errors="ignore"):
+                continue
+        except OSError:
+            pass
+        return str(p)
+    return None
 
 
 def _resolve_extension_dir() -> Path:
@@ -126,6 +461,26 @@ def _format_duration(seconds: int | None) -> str:
     if hours > 0:
         return f"{hours:02d}:{mins:02d}:{secs:02d}"
     return f"{mins:02d}:{secs:02d}"
+
+
+def _matches_category(item: DownloadItemView, category_key: str) -> bool:
+    if category_key == "all":
+        return True
+    if category_key == "completed":
+        return item.status == "complete"
+
+    ext = Path(item.filename).suffix.lower()
+    if category_key == "music":
+        return ext in AUDIO_EXTS
+    if category_key == "video":
+        if ext in AUDIO_EXTS or ext in PROGRAM_EXTS or ext in DOC_EXTS:
+            return False
+        return item.media_type == "media" or ext in VIDEO_EXTS
+    if category_key == "programs":
+        return ext in PROGRAM_EXTS
+    if category_key == "docs":
+        return ext in DOC_EXTS
+    return True
 
 
 class BridgeSignalEmitter(QObject):
@@ -199,11 +554,12 @@ class YtDlpUpdaterDialog(QDialog):
 
         self.progress_label = QLabel("Güncellemek için aşağıdaki düğmeye basın.")
         self.progress_label.setWordWrap(True)
-        self.progress_label.setStyleSheet("color: #1c7ed6; font-weight: bold;")
+        self.progress_label.setStyleSheet("color: #60a5fa; font-weight: bold;")
         layout.addWidget(self.progress_label)
 
         btn_row = QHBoxLayout()
         self.btn_update = QPushButton("Şimdi Güncelle")
+        self.btn_update.setObjectName("primaryBtn")
         self.btn_update.clicked.connect(self._start_update)
 
         self.btn_close = QPushButton("Kapat")
@@ -238,19 +594,19 @@ class YtDlpUpdaterDialog(QDialog):
     def _on_done(self, msg: str) -> None:
         self.btn_update.setEnabled(True)
         self.btn_close.setEnabled(True)
-        self.progress_label.setStyleSheet("color: #2b8a3e; font-weight: bold;")
+        self.progress_label.setStyleSheet("color: #4ade80; font-weight: bold;")
         self.progress_label.setText(msg)
         self._refresh_current_info()
 
     def _on_failed(self, err: str) -> None:
         self.btn_update.setEnabled(True)
         self.btn_close.setEnabled(True)
-        self.progress_label.setStyleSheet("color: #c92a2a; font-weight: bold;")
+        self.progress_label.setStyleSheet("color: #f87171; font-weight: bold;")
         self.progress_label.setText(err)
 
 
 class BrowserExtensionDialog(QDialog):
-    """Tarayıcı eklentisini kolayca yüklemek için rehber ve yardımcı pencere."""
+    """Brave, Google Chrome ve Mozilla Firefox için tek tıkla eklenti yükleme ve etkinleştirme penceresi."""
 
     def __init__(
         self,
@@ -262,24 +618,57 @@ class BrowserExtensionDialog(QDialog):
         self.config_manager = config_manager
         self.config = config_manager.load()
         self.extension_dir = _resolve_extension_dir()
-        self.browsers = _detect_installed_browsers()
 
-        self.setWindowTitle("Tarayıcı Eklentisi Kurulumu - Med Download")
-        self.setMinimumWidth(580)
+        self.setWindowTitle("Tarayıcı Eklentileri (Brave • Chrome • Mozilla) - Med Download")
+        self.setMinimumWidth(620)
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout.setSpacing(12)
 
         intro = QLabel(
-            "<b>Tarayıcınızdan tek tıkla dosya ve video yakalamak için Med Download eklentisini yükleyin.</b><br>"
-            "Eklenti yüklendiğinde program açıkken 5 MB üzeri dosyalar otomatik yakalanır ve video sayfalarına "
-            "sağ tıklayıp kalite seçebilirsiniz."
+            "<b>Tarayıcı Eklentisi Kurulum Rehberi:</b><br>"
+            "Tarayıcı güvenlik kuralları gereği yerel eklentiler tek adımlık kullanıcı onayıyla etkinleştirilir. "
+            "Aşağıdaki düğmeye bastığınızda ilgili sayfa açılır ve gerekli dosya yolu panonuza kopyalanır."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        # Klasör yolu kutusu
-        path_group = QGroupBox("1. Eklenti Klasörü")
+        # 1. Tarayıcı Kartları (Brave, Google Chrome, Mozilla Firefox)
+        browsers_group = QGroupBox("1. Tarayıcı Seçin ve Etkinleştirin")
+        browsers_layout = QVBoxLayout(browsers_group)
+        browsers_layout.setSpacing(8)
+
+        for spec in TARGET_BROWSERS:
+            binary = _resolve_browser_binary(spec)
+            card = QFrame()
+            card.setObjectName("browserRowCard")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(12, 10, 12, 10)
+            row.setSpacing(10)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            state_badge = "● Kurulu" if binary else "○ Sistemde bulunamadı"
+            state_color = "#4ade80" if binary else "#94a3b8"
+            title_lbl = QLabel(f"<b>{spec.name}</b> &nbsp;&nbsp;<span style='color:{state_color}; font-size:11px;'>{state_badge}</span>")
+            sub_lbl = QLabel(spec.subtitle)
+            sub_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
+            info_col.addWidget(title_lbl)
+            info_col.addWidget(sub_lbl)
+
+            install_btn = QPushButton("Yükle ve Etkinleştir")
+            install_btn.setObjectName("successBtn" if binary else "")
+            install_btn.setMinimumWidth(165)
+            install_btn.clicked.connect(lambda _checked=False, s=spec: self._install_and_activate(s))
+
+            row.addLayout(info_col, 1)
+            row.addWidget(install_btn)
+            browsers_layout.addWidget(card)
+
+        layout.addWidget(browsers_group)
+
+        # 2. Eklenti Klasör Yolu
+        path_group = QGroupBox("2. Eklenti Klasör Konumu")
         path_layout = QHBoxLayout(path_group)
         self.path_edit = QLineEdit(str(self.extension_dir))
         self.path_edit.setReadOnly(True)
@@ -295,96 +684,94 @@ class BrowserExtensionDialog(QDialog):
         path_layout.addWidget(btn_open_dir)
         layout.addWidget(path_group)
 
-        # Algılanan tarayıcılar kutusu
-        browser_group = QGroupBox("2. Tarayıcı Uzantılar Sayfasını Aç")
-        browser_layout = QVBoxLayout(browser_group)
-
-        if self.browsers:
-            browser_layout.addWidget(
-                QLabel("Bilgisayarınızda algılanan tarayıcılar (tıklayınca uzantı adresi panoya kopyalanır ve tarayıcı açılır):")
-            )
-            btn_row = QHBoxLayout()
-            for browser in self.browsers:
-                btn = QPushButton(f"{browser.name} Uzantılarını Aç")
-                btn.clicked.connect(lambda _checked=False, b=browser: self._launch_browser(b))
-                btn_row.addWidget(btn)
-            browser_layout.addLayout(btn_row)
-        else:
-            browser_layout.addWidget(
-                QLabel("Otomatik tarayıcı algılanamadı. Tarayıcınızı açıp adres çubuğuna aşağıdakilerden birini yazın:")
-            )
-            fallback_row = QHBoxLayout()
-            for label, url_text in (
-                ("Brave Adresini Kopyala", "brave://extensions"),
-                ("Chrome Adresini Kopyala", "chrome://extensions"),
-                ("Firefox Adresini Kopyala", "about:debugging#/runtime/this-firefox"),
-            ):
-                btn = QPushButton(label)
-                btn.clicked.connect(lambda _checked=False, u=url_text: self._copy_url_only(u))
-                fallback_row.addWidget(btn)
-            browser_layout.addLayout(fallback_row)
-
-        layout.addWidget(browser_group)
-
-        # Kurulum adımları özeti
-        steps_group = QGroupBox("3. Kurulum Adımları (Tek Seferlik)")
-        steps_layout = QVBoxLayout(steps_group)
-        steps_label = QLabel(
-            "• <b>Brave / Chrome / Chromium:</b> Adres çubuğuna <code>brave://extensions</code> veya "
-            "<code>chrome://extensions</code> yapıştırın → Sağ üstten <b>Geliştirici modu</b>nu açın → "
-            "<b>Paketlenmemiş öğe yükle</b> deyip yukarıdaki <code>browser-extension</code> klasörünün içindeyken "
-            "sağ alttan <b>Seç</b> düğmesine basın.<br>"
-            "• <b>Firefox:</b> Adres çubuğuna <code>about:debugging#/runtime/this-firefox</code> yapıştırın → "
-            "<b>Geçici Eklenti Yükle</b> deyip klasör içindeki <code>manifest.json</code> dosyasını seçin."
-        )
-        steps_label.setWordWrap(True)
-        steps_layout.addWidget(steps_label)
-        layout.addWidget(steps_group)
-
         self.feedback_label = QLabel("")
         self.feedback_label.setWordWrap(True)
-        self.feedback_label.setStyleSheet("color: #1c7ed6; font-weight: bold;")
+        self.feedback_label.setStyleSheet("color: #4ade80; font-weight: bold;")
         layout.addWidget(self.feedback_label)
 
-        # Alt satır: bir daha gösterme + kapat
         bottom_row = QHBoxLayout()
         self.dont_show_checkbox = QCheckBox("Program açılışında bu pencereyi bir daha gösterme")
         self.dont_show_checkbox.setChecked(not self.config.show_extension_prompt_on_start)
         bottom_row.addWidget(self.dont_show_checkbox, 1)
 
-        close_label = "Daha Sonra / Kapat" if startup_mode else "Kapat"
+        close_label = "Kapat" if not startup_mode else "Tamam / Kapat"
         btn_close = QPushButton(close_label)
         btn_close.clicked.connect(self._save_and_close)
         bottom_row.addWidget(btn_close)
         layout.addLayout(bottom_row)
 
+    def _install_and_activate(self, spec: BrowserSpec) -> None:
+        if not self.extension_dir.is_dir():
+            QMessageBox.warning(self, "Klasör Bulunamadı", f"Eklenti klasörü bulunamadı: {self.extension_dir}")
+            return
+
+        binary = _resolve_browser_binary(spec)
+        if not binary:
+            QApplication.clipboard().setText(str(self.extension_dir))
+            self.feedback_label.setStyleSheet("color: #fbbf24; font-weight: bold;")
+            self.feedback_label.setText(
+                f"{spec.name} sistemde bulunamadı. Eklenti klasör yolu panoya kopyalandı."
+            )
+            return
+
+        if spec.is_firefox:
+            xpi_path = self.extension_dir.parent / "dist" / "med-download-firefox.xpi"
+            xpi_path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(xpi_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for item in self.extension_dir.rglob("*"):
+                    if item.is_file():
+                        zf.write(item, item.relative_to(self.extension_dir))
+
+            manifest_path = str(self.extension_dir / "manifest.json")
+            QApplication.clipboard().setText(manifest_path)
+            try:
+                subprocess.Popen(
+                    [binary, "--new-tab", spec.extensions_url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.feedback_label.setStyleSheet("color: #fbbf24; font-weight: bold;")
+                self.feedback_label.setText(
+                    "1) Firefox'ta açılan sayfada 'Geçici eklenti yükle...' düğmesine basın.\n"
+                    "2) Açılan dosya penceresinde Ctrl+V yapıp Enter'a basın (manifest.json yolu panonuza kopyalandı).\n"
+                    "Not: Mozilla güvenlik politikası gereği imzasız yerel eklentiler yalnızca geçici modda çalışır."
+                )
+            except OSError as exc:
+                self.feedback_label.setStyleSheet("color: #f87171; font-weight: bold;")
+                self.feedback_label.setText(f"Firefox başlatılamadı: {exc}")
+            return
+
+        # Brave / Google Chrome: Uzantılar sekmesini aç ve klasör yolunu panoya kopyala
+        ext_path_str = str(self.extension_dir)
+        QApplication.clipboard().setText(ext_path_str)
+        try:
+            subprocess.Popen(
+                [binary, f"--load-extension={ext_path_str}", spec.extensions_url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.feedback_label.setStyleSheet("color: #4ade80; font-weight: bold;")
+            self.feedback_label.setText(
+                f"✓ {spec.name} açıldı ve eklenti klasör yolu panoya kopyalandı! "
+                "Açılan sayfada sağ üstten 'Geliştirici modu'nu açın → 'Paketlenmemiş öğe yükle'ye tıklayın → "
+                "Ctrl+V yapıp Enter'a basın."
+            )
+        except OSError as exc:
+            self.feedback_label.setStyleSheet("color: #f87171; font-weight: bold;")
+            self.feedback_label.setText(f"{spec.name} başlatılamadı: {exc}")
+
     def _copy_extension_path(self) -> None:
         QApplication.clipboard().setText(str(self.extension_dir))
+        self.feedback_label.setStyleSheet("color: #60a5fa; font-weight: bold;")
         self.feedback_label.setText("Eklenti klasör yolu panoya kopyalandı.")
 
     def _open_extension_dir(self) -> None:
         if self.extension_dir.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.extension_dir)))
+            self.feedback_label.setStyleSheet("color: #60a5fa; font-weight: bold;")
             self.feedback_label.setText("Eklenti klasörü dosya yöneticisinde açıldı.")
         else:
             QMessageBox.warning(self, "Klasör Bulunamadı", f"Klasör mevcut değil: {self.extension_dir}")
-
-    def _copy_url_only(self, ext_url: str) -> None:
-        QApplication.clipboard().setText(ext_url)
-        self.feedback_label.setText(f"'{ext_url}' panoya kopyalandı. Tarayıcı adres çubuğuna yapıştırıp Enter'a basın.")
-
-    def _launch_browser(self, browser: DetectedBrowser) -> None:
-        QApplication.clipboard().setText(browser.extensions_url)
-        try:
-            subprocess.Popen([browser.binary], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.feedback_label.setText(
-                f"{browser.name} açıldı ve '{browser.extensions_url}' panoya kopyalandı. "
-                "Adres çubuğuna Ctrl+V ile yapıştırıp Enter'a basın."
-            )
-        except OSError as exc:
-            self.feedback_label.setText(
-                f"Tarayıcı başlatılamadı ({exc}), ancak '{browser.extensions_url}' panoya kopyalandı."
-            )
 
     def _save_and_close(self) -> None:
         self.config.show_extension_prompt_on_start = not self.dont_show_checkbox.isChecked()
@@ -407,9 +794,10 @@ class QualitySelectionDialog(QDialog):
         self.selected_dir: str = default_dir
 
         self.setWindowTitle("Kalite ve Format Seçimi - Med Download")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(580)
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
 
         title_label = QLabel(f"<b>Başlık:</b> {media_info.title}")
         title_label.setWordWrap(True)
@@ -418,6 +806,7 @@ class QualitySelectionDialog(QDialog):
         uploader = media_info.uploader or "Bilinmiyor"
         duration = _format_duration(media_info.duration_seconds)
         meta_label = QLabel(f"<b>Kanal / Kaynak:</b> {uploader} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Süre:</b> {duration}")
+        meta_label.setStyleSheet("color: #9ba3b0;")
         layout.addWidget(meta_label)
 
         layout.addWidget(QLabel("İndirmek istediğiniz kaliteyi seçin (en yüksekten en düşüğe):"))
@@ -444,6 +833,7 @@ class QualitySelectionDialog(QDialog):
 
         buttons = QDialogButtonBox()
         start_btn = buttons.addButton("İndirmeyi Başlat", QDialogButtonBox.ButtonRole.AcceptRole)
+        start_btn.setObjectName("primaryBtn")
         cancel_btn = buttons.addButton("Vazgeç", QDialogButtonBox.ButtonRole.RejectRole)
         start_btn.clicked.connect(self._accept_selection)
         cancel_btn.clicked.connect(self.reject)
@@ -473,7 +863,7 @@ class SettingsDialog(QDialog):
         self.config: AppConfig = config_manager.load()
 
         self.setWindowTitle("Ayarlar - Med Download")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -507,10 +897,16 @@ class SettingsDialog(QDialog):
         self.prompt_ext_checkbox.setChecked(self.config.show_extension_prompt_on_start)
         form.addRow("", self.prompt_ext_checkbox)
 
+        autostart_file = Path.home() / ".config" / "autostart" / "med-download.desktop"
+        self.autostart_checkbox = QCheckBox("Bilgisayar açıldığında Med Download'ı otomatik başlat")
+        self.autostart_checkbox.setChecked(autostart_file.is_file())
+        form.addRow("", self.autostart_checkbox)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox()
         save_btn = buttons.addButton("Kaydet", QDialogButtonBox.ButtonRole.AcceptRole)
+        save_btn.setObjectName("primaryBtn")
         cancel_btn = buttons.addButton("İptal", QDialogButtonBox.ButtonRole.RejectRole)
         save_btn.clicked.connect(self._save)
         cancel_btn.clicked.connect(self.reject)
@@ -533,11 +929,22 @@ class SettingsDialog(QDialog):
         self.config.max_download_speed_kbps = self.speed_spin.value()
         self.config.show_extension_prompt_on_start = self.prompt_ext_checkbox.isChecked()
         self.config_manager.save(self.config)
+
+        autostart_dir = Path.home() / ".config" / "autostart"
+        autostart_file = autostart_dir / "med-download.desktop"
+        src_desktop = Path.home() / ".local" / "share" / "applications" / "med-download.desktop"
+        if self.autostart_checkbox.isChecked():
+            autostart_dir.mkdir(parents=True, exist_ok=True)
+            if src_desktop.is_file():
+                shutil.copy2(src_desktop, autostart_file)
+        else:
+            autostart_file.unlink(missing_ok=True)
+
         self.accept()
 
 
 class MainWindow(QMainWindow):
-    """Med Download ana masaüstü penceresi."""
+    """Med Download modern koyu masaüstü penceresi."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -545,15 +952,17 @@ class MainWindow(QMainWindow):
         self.manager = DownloadManager(config_manager=self.config_manager)
         self._inspect_worker: MediaInspectWorker | None = None
         self._items_by_id: dict[int, DownloadItemView] = {}
+        self._current_category: str = "all"
+        self._search_query: str = ""
 
         self._bridge_emitter = BridgeSignalEmitter(self)
         self._bridge_emitter.capture_received.connect(self._on_browser_capture)
         self.bridge = BrowserBridgeServer(on_capture=self._bridge_emitter.capture_received.emit)
 
-        self.setWindowTitle(f"{__app_name__} v{__version__}")
-        self.resize(1020, 560)
+        self.setWindowTitle(f"{__app_name__} v{__version__} • {INSTAGRAM_HANDLE}")
+        self.resize(1200, 640)
 
-        app_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown)
+        app_icon = build_app_icon()
         self.setWindowIcon(app_icon)
 
         self._build_ui()
@@ -563,7 +972,7 @@ class MainWindow(QMainWindow):
             self.manager.start()
             bridge_active = self.bridge.start()
             bridge_note = "Tarayıcı köprüsü aktif." if bridge_active else "Tarayıcı köprüsü başlatılamadı."
-            self.status_bar.showMessage(f"İndirme motoru hazır. {bridge_note}")
+            self.status_bar.showMessage(f"İndirme motoru hazır. {bridge_note}  |  Geliştirici: {INSTAGRAM_HANDLE}")
         except ManagerError as exc:
             QMessageBox.critical(self, "Motor Hatası", str(exc))
             self.status_bar.showMessage(f"Hata: {exc}")
@@ -580,28 +989,118 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
+        shell = QHBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+
+        # Sol Kategori Kenar Çubuğu
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(235)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(12, 14, 12, 14)
+        side_layout.setSpacing(10)
+
+        # Marka kartı
+        brand_card = QFrame()
+        brand_card.setObjectName("brandCard")
+        brand_row = QHBoxLayout(brand_card)
+        brand_row.setContentsMargins(10, 10, 10, 10)
+        brand_row.setSpacing(10)
+
+        logo_label = QLabel()
+        logo_label.setPixmap(render_med_icon_pixmap(44))
+        logo_label.setFixedSize(44, 44)
+        logo_label.setStyleSheet("background: transparent;")
+
+        brand_texts = QVBoxLayout()
+        brand_texts.setSpacing(1)
+        title_lbl = QLabel(__app_name__)
+        title_lbl.setObjectName("brandTitle")
+        sub_lbl = QLabel(f"Linux Sürümü v{__version__}")
+        sub_lbl.setObjectName("brandSub")
+        brand_texts.addWidget(title_lbl)
+        brand_texts.addWidget(sub_lbl)
+
+        brand_row.addWidget(logo_label)
+        brand_row.addLayout(brand_texts, 1)
+        side_layout.addWidget(brand_card)
+
+        # Instagram İmza Rozeti (@serdarname0)
+        self.signature_btn = QPushButton(f"  {INSTAGRAM_HANDLE}")
+        self.signature_btn.setIcon(render_instagram_icon(20))
+        self.signature_btn.setIconSize(QSize(20, 20))
+        self.signature_btn.setObjectName("signatureBtn")
+        self.signature_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.signature_btn.setToolTip(f"Instagram hesabını aç: {INSTAGRAM_URL}")
+        self.signature_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(INSTAGRAM_URL)))
+        side_layout.addWidget(self.signature_btn)
+
+        cat_header = QLabel("KATEGORİLER")
+        cat_header.setObjectName("sidebarSectionTitle")
+        side_layout.addWidget(cat_header)
+
+        self.category_list = QListWidget()
+        self.category_list.setObjectName("categoryList")
+        self.category_list.setIconSize(QSize(18, 18))
+        for key, label, symbol in CATEGORIES:
+            item = QListWidgetItem(f"{symbol}   {label}")
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self.category_list.addItem(item)
+        self.category_list.setCurrentRow(0)
+        self.category_list.currentItemChanged.connect(self._on_category_changed)
+        side_layout.addWidget(self.category_list, 1)
+
+        # Alt köprü durumu kartı
+        bridge_card = QFrame()
+        bridge_card.setObjectName("bridgeCard")
+        bridge_layout = QVBoxLayout(bridge_card)
+        bridge_layout.setContentsMargins(10, 8, 10, 8)
+        bridge_layout.setSpacing(2)
+        self.side_bridge_label = QLabel("● Köprü: Kontrol ediliyor...")
+        self.side_bridge_label.setStyleSheet("color: #4ade80; font-weight: 600; font-size: 12px; background: transparent;")
+        self.side_speed_label = QLabel("Hız: -")
+        self.side_speed_label.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
+        bridge_layout.addWidget(self.side_bridge_label)
+        bridge_layout.addWidget(self.side_speed_label)
+        side_layout.addWidget(bridge_card)
+
+        shell.addWidget(sidebar)
+
+        # Sağ Ana Çalışma Alanı
+        right_panel = QWidget()
+        root = QVBoxLayout(right_panel)
+        root.setContentsMargins(14, 14, 14, 12)
         root.setSpacing(10)
 
-        # Üst URL giriş çubuğu
+        # Üst URL giriş çubuğu + Panodan Yapıştır
         url_row = QHBoxLayout()
+        url_row.setSpacing(8)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Dosya veya video bağlantısını (URL) buraya yapıştırın...")
-        self.url_input.returnPressed.connect(self.handle_file_download)
+        self.url_input.returnPressed.connect(self.handle_analyze_media)
 
-        self.btn_download_file = QPushButton("Dosya İndir")
-        self.btn_download_file.clicked.connect(self.handle_file_download)
+        self.btn_paste_url = QPushButton("Yapıştır")
+        self.btn_paste_url.setToolTip("Panodaki bağlantıyı yapıştır")
+        self.btn_paste_url.clicked.connect(self._paste_from_clipboard)
 
         self.btn_analyze_media = QPushButton("Video / Akış Analiz Et")
+        self.btn_analyze_media.setObjectName("primaryBtn")
         self.btn_analyze_media.clicked.connect(self.handle_analyze_media)
 
+        self.btn_download_file = QPushButton("Dosya İndir")
+        self.btn_download_file.setObjectName("accentBtn")
+        self.btn_download_file.clicked.connect(self.handle_file_download)
+
         url_row.addWidget(self.url_input, 1)
-        url_row.addWidget(self.btn_download_file)
+        url_row.addWidget(self.btn_paste_url)
         url_row.addWidget(self.btn_analyze_media)
+        url_row.addWidget(self.btn_download_file)
         root.addLayout(url_row)
 
         # Araç düğmeleri çubuğu
         action_row = QHBoxLayout()
+        action_row.setSpacing(6)
         self.btn_pause = QPushButton("Duraklat")
         self.btn_pause.clicked.connect(self.handle_pause)
 
@@ -609,12 +1108,17 @@ class MainWindow(QMainWindow):
         self.btn_resume.clicked.connect(self.handle_resume)
 
         self.btn_remove = QPushButton("Sil / İptal")
+        self.btn_remove.setObjectName("dangerBtn")
         self.btn_remove.clicked.connect(self.handle_remove)
+
+        self.btn_clear_done = QPushButton("Bitenleri Temizle")
+        self.btn_clear_done.setToolTip("Tamamlanan kayıtları listeden temizler (dosyalar silinmez)")
+        self.btn_clear_done.clicked.connect(self.handle_clear_completed)
 
         self.btn_open_folder = QPushButton("Klasörü Aç")
         self.btn_open_folder.clicked.connect(self.handle_open_folder)
 
-        self.btn_extension = QPushButton("Tarayıcı Eklentisi")
+        self.btn_extension = QPushButton("Tarayıcı Eklentileri")
         self.btn_extension.clicked.connect(lambda: self.handle_extension_setup(startup_mode=False))
 
         self.btn_update_ytdlp = QPushButton("yt-dlp Güncelle")
@@ -629,6 +1133,7 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.btn_pause)
         action_row.addWidget(self.btn_resume)
         action_row.addWidget(self.btn_remove)
+        action_row.addWidget(self.btn_clear_done)
         action_row.addWidget(self.btn_open_folder)
         action_row.addStretch(1)
         action_row.addWidget(self.btn_extension)
@@ -637,15 +1142,40 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.btn_tray)
         root.addLayout(action_row)
 
+        # Aktif kategori başlık bandı + Anlık Arama Kutusu
+        cat_bar = QHBoxLayout()
+        self.active_cat_label = QLabel("Kategori: Tümü")
+        self.active_cat_label.setStyleSheet("font-weight: 700; color: #fbbf24; font-size: 13px;")
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Listede ara (dosya adı)...")
+        self.search_input.setMaximumWidth(260)
+        self.search_input.textChanged.connect(self._on_search_changed)
+
+        self.active_count_label = QLabel("0 kayıt")
+        self.active_count_label.setStyleSheet("color: #8b949e; font-size: 12px;")
+
+        cat_bar.addWidget(self.active_cat_label)
+        cat_bar.addStretch(1)
+        cat_bar.addWidget(self.search_input)
+        cat_bar.addWidget(self.active_count_label)
+        root.addLayout(cat_bar)
+
         # İndirme listesi tablosu
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Dosya Adı", "Durum", "İlerleme", "Boyut", "Hız", "Kalan Süre"]
         )
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_context_menu)
+        self.table.doubleClicked.connect(self._open_selected_file)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -653,18 +1183,81 @@ class MainWindow(QMainWindow):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
 
         root.addWidget(self.table, 1)
+        shell.addWidget(right_panel, 1)
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
 
+    def _paste_from_clipboard(self) -> None:
+        text = (QApplication.clipboard().text() or "").strip()
+        if text:
+            self.url_input.setText(text)
+            self.url_input.setFocus()
+
+    def _on_search_changed(self, text: str) -> None:
+        self._search_query = text.strip().lower()
+        self.refresh_downloads()
+
+    def _on_category_changed(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
+        if not current:
+            return
+        self._current_category = str(current.data(Qt.ItemDataRole.UserRole) or "all")
+        cat_title = next((lbl for k, lbl, _ in CATEGORIES if k == self._current_category), "Tümü")
+        self.active_cat_label.setText(f"Kategori: {cat_title}")
+        self.refresh_downloads()
+
+    def _show_table_context_menu(self, pos) -> None:
+        rec_id = self._selected_record_id()
+        if rec_id is None or rec_id not in self._items_by_id:
+            return
+        item = self._items_by_id[rec_id]
+
+        menu = QMenu(self)
+        act_open = menu.addAction("Dosyayı Aç / Oynat")
+        act_folder = menu.addAction("Klasörde Göster")
+        act_copy_url = menu.addAction("İndirme Bağlantısını Kopyala")
+        menu.addSeparator()
+        act_resume = menu.addAction("Sürdür / Yeniden Başlat")
+        act_remove = menu.addAction("Sil / İptal Et")
+
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen == act_open:
+            self._open_selected_file()
+        elif chosen == act_folder:
+            self.handle_open_folder()
+        elif chosen == act_copy_url:
+            QApplication.clipboard().setText(item.url)
+        elif chosen == act_resume:
+            self.handle_resume()
+        elif chosen == act_remove:
+            self.handle_remove()
+
+    def _open_selected_file(self) -> None:
+        rec_id = self._selected_record_id()
+        if rec_id is None or rec_id not in self._items_by_id:
+            return
+        fp = Path(self._items_by_id[rec_id].filepath)
+        if fp.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(fp)))
+        else:
+            QMessageBox.information(self, "Bilgi", "Dosya henüz tamamlanmadı veya diskte bulunamadı.")
+
+    def handle_clear_completed(self) -> None:
+        completed_ids = [it.id for it in self._items_by_id.values() if it.status == "complete"]
+        if not completed_ids:
+            return
+        for rid in completed_ids:
+            self.manager.remove(rid, delete_files=False)
+        self.refresh_downloads()
+
     def _setup_tray(self, icon) -> None:
         self.tray_icon = QSystemTrayIcon(icon, self)
-        self.tray_icon.setToolTip(__app_name__)
+        self.tray_icon.setToolTip(f"{__app_name__} ({INSTAGRAM_HANDLE})")
 
         tray_menu = QMenu()
         show_action = QAction("Pencereyi Göster", self)
         show_action.triggered.connect(self._restore_from_tray)
-        ext_action = QAction("Tarayıcı Eklentisi Kurulumu", self)
+        ext_action = QAction("Tarayıcı Eklentileri", self)
         ext_action.triggered.connect(lambda: self.handle_extension_setup(startup_mode=False))
         quit_action = QAction("Çıkış", self)
         quit_action.triggered.connect(self.close)
@@ -705,7 +1298,6 @@ class MainWindow(QMainWindow):
         return int(first_item.data(Qt.ItemDataRole.UserRole))
 
     def _on_browser_capture(self, request: CaptureRequest) -> None:
-        """Tarayıcı eklentisinden yakalanan dosya veya video bağlantısını işler."""
         headers: dict[str, str] = {}
         if request.referer:
             headers["Referer"] = request.referer
@@ -733,32 +1325,60 @@ class MainWindow(QMainWindow):
 
     def refresh_downloads(self) -> None:
         selected_id = self._selected_record_id()
-        items = self.manager.sync_and_list()
-        self._items_by_id = {item.id: item for item in items}
+        all_items = self.manager.sync_and_list()
+        self._items_by_id = {item.id: item for item in all_items}
 
-        self.table.setRowCount(len(items))
+        for idx, (key, label, symbol) in enumerate(CATEGORIES):
+            count = sum(1 for it in all_items if _matches_category(it, key))
+            list_item = self.category_list.item(idx)
+            if list_item:
+                list_item.setText(f"{symbol}   {label} ({count})")
+
+        filtered_items = [
+            it
+            for it in all_items
+            if _matches_category(it, self._current_category)
+            and (not self._search_query or self._search_query in it.filename.lower())
+        ]
+        self.active_count_label.setText(f"{len(filtered_items)} kayıt gösteriliyor")
+
+        self.table.setRowCount(len(filtered_items))
         total_speed = 0
         active_count = 0
 
-        for row_idx, item in enumerate(items):
+        for item in all_items:
             if item.status == "active":
                 active_count += 1
                 total_speed += item.speed_bps
 
+        for row_idx, item in enumerate(filtered_items):
             name_cell = QTableWidgetItem(item.filename)
             name_cell.setData(Qt.ItemDataRole.UserRole, item.id)
             name_cell.setToolTip(item.url)
+            name_font = QFont()
+            name_font.setBold(True)
+            name_cell.setFont(name_font)
 
             status_text = item.status_tr
             if item.status == "error" and item.error_message:
                 status_text = f"Hata: {item.error_message[:40]}"
 
             status_cell = QTableWidgetItem(status_text)
+            if item.status == "complete":
+                status_cell.setForeground(QColor("#4ade80"))
+            elif item.status == "active":
+                status_cell.setForeground(QColor("#60a5fa"))
+            elif item.status == "paused":
+                status_cell.setForeground(QColor("#fbbf24"))
+            elif item.status == "error":
+                status_cell.setForeground(QColor("#f87171"))
+
             if item.error_message:
                 status_cell.setToolTip(item.error_message)
 
             progress_cell = QTableWidgetItem(f"%{item.percent:.1f}")
             progress_cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            progress_cell.setForeground(QColor("#fbbf24" if item.status == "active" else "#cbd5e1"))
 
             if item.total_bytes > 0:
                 size_str = f"{_format_bytes(item.completed_bytes)} / {_format_bytes(item.total_bytes)}"
@@ -786,8 +1406,13 @@ class MainWindow(QMainWindow):
                 self.table.selectRow(row_idx)
 
         bridge_tag = "Köprü: Aktif" if self.bridge.is_running else "Köprü: Kapalı"
+        self.side_bridge_label.setText(f"● {bridge_tag}")
+        self.side_bridge_label.setStyleSheet(
+            f"color: {'#4ade80' if self.bridge.is_running else '#f87171'}; font-weight: 600; font-size: 12px; background: transparent;"
+        )
+        self.side_speed_label.setText(f"Aktif: {active_count}  |  Hız: {_format_speed(total_speed)}")
         self.status_bar.showMessage(
-            f"Aktif indirme: {active_count}  |  Toplam hız: {_format_speed(total_speed)}  |  Toplam kayıt: {len(items)}  |  {bridge_tag}"
+            f"Aktif indirme: {active_count}  |  Toplam hız: {_format_speed(total_speed)}  |  Toplam kayıt: {len(all_items)}  |  {bridge_tag}  |  {INSTAGRAM_HANDLE}"
         )
 
     def handle_file_download(self) -> None:
@@ -922,16 +1547,35 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.refresh_timer.stop()
-        self.bridge.stop()
-        self.manager.shutdown()
+        self.hide()
         if hasattr(self, "tray_icon"):
             self.tray_icon.hide()
+
+        def _cleanup_backend() -> None:
+            try:
+                self.bridge.stop()
+            except Exception:
+                pass
+            try:
+                self.manager.shutdown()
+            except Exception:
+                pass
+
+        threading.Thread(target=_cleanup_backend, daemon=True).start()
         event.accept()
 
 
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName(__app_name__)
+    app.setDesktopFileName("med-download")
+    app.setStyleSheet(DARK_STYLESHEET)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    install_desktop_icon_and_entry(repo_root)
+    sync_browser_extension_icons(repo_root / "browser-extension")
+    app.setWindowIcon(build_app_icon())
+
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

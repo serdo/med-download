@@ -1,15 +1,8 @@
 __pycache__/
 *.py[cod]
-*$py.class
 .venv/
 venv/
-env/
-build/
 dist/
+build/
 *.egg-info/
-.pytest_cache/
-.mypy_cache/
-*.AppImage
-AppDir/
-.vscode/
-.idea/
+.med-tmp/

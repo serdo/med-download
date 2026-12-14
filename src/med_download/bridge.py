@@ -22,9 +22,11 @@ def remember_captured_headers(url: str, headers: dict[str, str]) -> None:
         return
     netloc = urlsplit(url).netloc
     with _HEADERS_LOCK:
-        _CAPTURED_HEADERS[url] = dict(clean)
+        existing_url = _CAPTURED_HEADERS.get(url, {})
+        _CAPTURED_HEADERS[url] = {**existing_url, **clean}
         if netloc:
-            _CAPTURED_HEADERS[f"host:{netloc}"] = dict(clean)
+            existing_host = _CAPTURED_HEADERS.get(f"host:{netloc}", {})
+            _CAPTURED_HEADERS[f"host:{netloc}"] = {**existing_host, **clean}
 
 
 def get_captured_headers(url: str) -> dict[str, str]:
@@ -97,7 +99,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Bulunamadı"})
 
     def do_POST(self) -> None:
-        if self.path.rstrip("/") != "/capture":
+        route = self.path.rstrip("/")
+        if route not in ("/capture", "/inspect"):
             self._send_json(404, {"ok": False, "error": "Bulunamadı"})
             return
 
@@ -118,10 +121,6 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "Geçersiz URL"})
             return
 
-        mode = str(data.get("mode") or "file").strip().lower()
-        if mode not in ("file", "media"):
-            mode = "file"
-
         referer = str(data.get("referer") or "").strip() or None
         user_agent = str(data.get("user_agent") or "").strip() or None
         cookie = str(data.get("cookie") or "").strip() or None
@@ -134,7 +133,43 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             captured_map["User-Agent"] = user_agent
         if cookie:
             captured_map["Cookie"] = cookie
+        if title:
+            captured_map["Title"] = title
         remember_captured_headers(url, captured_map)
+
+        if route == "/inspect":
+            from med_download.media import MediaError, analyze_url
+
+            try:
+                info = analyze_url(url, timeout=20)
+                formats_payload = [
+                    {
+                        "label": opt.label,
+                        "height": opt.height,
+                        "ext": opt.ext,
+                        "has_video": opt.has_video,
+                        "quality_label": f"{opt.height}p MP4" if opt.height > 0 else "Sadece Ses (M4A)",
+                    }
+                    for opt in info.formats
+                ]
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "title": info.title,
+                        "duration_seconds": info.duration_seconds,
+                        "formats": formats_payload,
+                    },
+                )
+            except MediaError as exc:
+                self._send_json(200, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(200, {"ok": False, "error": f"Analiz hatası: {exc}"})
+            return
+
+        mode = str(data.get("mode") or "file").strip().lower()
+        if mode not in ("file", "media"):
+            mode = "file"
 
         req = CaptureRequest(
             url=url,

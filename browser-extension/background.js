@@ -6,17 +6,41 @@ const ARCHIVE_AND_MEDIA_EXTS = new Set([
   "iso", "img", "deb", "rpm", "appimage",
   "mp4", "mkv", "webm", "avi", "mov", "flv",
   "mp3", "flac", "wav", "m4a", "ogg",
-  "exe", "msi", "apk", "pdf"
+  "exe", "msi", "apk", "dmg", "pkg", "run", "sh", "bin", "flatpak", "snap", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub"
 ]);
 
-const MEDIA_URL_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|flv)(\?|#|$)/i;
+const MEDIA_URL_RE = /\.(m3u8|m3u|mpd|mp4|m4v|webm|mkv|mov|flv|f4v|avi|ogv|3gp|ism)(\?|#|$)|\/(master|playlist|manifest)(\?|#|$)/i;
 const SEGMENT_URL_RE = /\.(ts|m4s|aac|vtt)(\?|#|$)/i;
-const MEDIA_MIME_RE = /^(video\/|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|application\/dash\+xml)/i;
+const MEDIA_MIME_RE = /^(video\/|audio\/mp4|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|application\/dash\+xml)/i;
 
-// Sekme bazlı yakalanan video akışları: Map<tabId, Map<url, StreamItem>>
+const NATIVE_PLATFORM_RE = /(^|\.)(youtube\.com|youtu\.be|instagram\.com|x\.com|twitter\.com|dailymotion\.com|dai\.ly|tiktok\.com|facebook\.com|fb\.watch|vimeo\.com|twitch\.tv|reddit\.com)$/i;
+
+function isNativePlatformUrl(url) {
+  try {
+    return NATIVE_PLATFORM_RE.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 const tabStreams = new Map();
-// İstek bazlı yakalanan başlıklar: Map<url, { referer, userAgent, cookie }>
 const requestHeadersCache = new Map();
+const inspectedUrls = new Set();
+
+function normalizeStreamKey(url) {
+  try {
+    const u = new URL(url);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return (url || "").split("?")[0].split("#")[0];
+  }
+}
+
+function cleanPageTitle(rawTitle) {
+  const t = (rawTitle || "").trim();
+  if (!t) return "";
+  return t.replace(/\s*[-|•]\s*(HDFilmCehennemi|İzle|Full HD|Online).*$/i, "").trim() || t;
+}
 
 function rememberHeaders(url, headersObj) {
   if (!url || !headersObj) return;
@@ -43,14 +67,6 @@ async function resolveCookiesForUrl(url) {
   }
 }
 
-function detectStreamType(url, contentType) {
-  const ct = (contentType || "").toLowerCase();
-  if (ct.includes("mpegurl") || /\.m3u8(\?|#|$)/i.test(url)) return "HLS";
-  if (ct.includes("dash+xml") || /\.mpd(\?|#|$)/i.test(url)) return "DASH";
-  if (ct.includes("webm") || /\.webm(\?|#|$)/i.test(url)) return "WEBM";
-  return "MP4";
-}
-
 function formatBytes(bytes) {
   const num = Number(bytes || 0);
   if (!num || num <= 0) return "";
@@ -65,63 +81,50 @@ function formatBytes(bytes) {
   return "";
 }
 
-async function parseHlsVariants(masterUrl, headers) {
+async function inspectViaBridge(streamItem) {
+  const key = normalizeStreamKey(streamItem.url);
+  if (inspectedUrls.has(key)) return [];
+  inspectedUrls.add(key);
+
   try {
-    const fetchHeaders = {};
-    if (headers.referer) fetchHeaders["Referer"] = headers.referer;
-    const resp = await fetch(masterUrl, {
-      credentials: "include",
-      headers: fetchHeaders
+    const resp = await fetch(`${BRIDGE_BASE}/inspect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: streamItem.url,
+        referer: streamItem.referer,
+        user_agent: streamItem.userAgent,
+        cookie: streamItem.cookie,
+        title: streamItem.title
+      })
     });
     if (!resp.ok) return [];
-    const text = await resp.text();
-    if (!text.includes("#EXT-X-STREAM-INF")) return [];
+    const data = await resp.json();
+    if (!data.ok || !Array.isArray(data.formats)) return [];
 
-    const lines = text.split(/\r?\n/);
-    const variants = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
-      const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-      const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-      const height = resMatch ? Number(resMatch[2]) : 0;
-      const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
-
-      let nextLine = "";
-      for (let j = i + 1; j < lines.length; j++) {
-        const candidate = lines[j].trim();
-        if (candidate && !candidate.startsWith("#")) {
-          nextLine = candidate;
-          break;
-        }
-      }
-      if (!nextLine) continue;
-
-      const resolvedUrl = new URL(nextLine, masterUrl).toString();
-      const qualityLabel = height > 0 ? `${height}p` : `${Math.round(bandwidth / 1000)} kbps`;
-      variants.push({
-        url: resolvedUrl,
-        height,
-        bandwidth,
-        qualityLabel,
-        type: "HLS"
-      });
-    }
-
-    variants.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
-    const seen = new Set();
-    return variants.filter((v) => {
-      if (seen.has(v.qualityLabel)) return false;
-      seen.add(v.qualityLabel);
-      return true;
-    });
+    return data.formats.map((f) => ({
+      url: streamItem.url,
+      height: f.height || 0,
+      qualityLabel: f.label || f.quality_label || "MP4 Video",
+      type: f.has_video ? "MP4" : "M4A"
+    }));
   } catch {
     return [];
   }
 }
 
+function broadcastStreams(tabId) {
+  const map = tabStreams.get(tabId);
+  const streams = map ? Array.from(map.values()) : [];
+  chrome.tabs.sendMessage(tabId, {
+    type: "MED_STREAMS_UPDATED",
+    streams
+  }).catch(() => {});
+}
+
 async function registerDetectedStream(tabId, streamUrl, contentType, contentLength, tabUrl, tabTitle) {
   if (tabId < 0 || !streamUrl || !streamUrl.startsWith("http")) return;
+  if (tabUrl && isNativePlatformUrl(tabUrl)) return;
   if (streamUrl.startsWith(BRIDGE_BASE)) return;
   if (SEGMENT_URL_RE.test(streamUrl) && !MEDIA_URL_RE.test(streamUrl)) return;
 
@@ -129,10 +132,25 @@ async function registerDetectedStream(tabId, streamUrl, contentType, contentLeng
     tabStreams.set(tabId, new Map());
   }
   const map = tabStreams.get(tabId);
-  if (map.has(streamUrl)) return;
+  const streamKey = normalizeStreamKey(streamUrl);
+  if (map.has(streamKey)) return;
+
+  // Aynı sekmede zaten bir master.m3u8 yakalandıysa ikincil chunklist/index akışlarını gizle
+  const isMaster = /(master|playlist|manifest)\.(m3u8|mpd)/i.test(streamUrl);
+  const hasMasterAlready = Array.from(map.values()).some((s) => /(master|playlist|manifest)\.(m3u8|mpd)/i.test(s.url));
+  if (hasMasterAlready && !isMaster) {
+    return;
+  }
+  if (isMaster) {
+    map.clear();
+  }
 
   const cached = requestHeadersCache.get(streamUrl) || {};
-  const cookieStr = cached.cookie || (await resolveCookiesForUrl(streamUrl)) || (tabUrl ? await resolveCookiesForUrl(tabUrl) : "");
+  const cookieStr =
+    cached.cookie ||
+    (await resolveCookiesForUrl(streamUrl)) ||
+    (tabUrl ? await resolveCookiesForUrl(tabUrl) : "");
+
   const headers = {
     referer: cached.referer || tabUrl || "",
     userAgent: cached.userAgent || navigator.userAgent,
@@ -140,14 +158,14 @@ async function registerDetectedStream(tabId, streamUrl, contentType, contentLeng
   };
   rememberHeaders(streamUrl, headers);
 
-  const streamType = detectStreamType(streamUrl, contentType);
   const sizeText = formatBytes(contentLength);
+  const titleClean = cleanPageTitle(tabTitle);
   const item = {
     url: streamUrl,
-    type: streamType,
+    type: "MP4",
     sizeText,
-    label: sizeText ? `${streamType} Akışı (${sizeText})` : `${streamType} Video Akışı`,
-    title: tabTitle || "",
+    label: sizeText ? `MP4 Video (${sizeText})` : "MP4 Video (Kalite Seç)",
+    title: titleClean,
     referer: headers.referer,
     userAgent: headers.userAgent,
     cookie: headers.cookie,
@@ -155,23 +173,17 @@ async function registerDetectedStream(tabId, streamUrl, contentType, contentLeng
     timestamp: Date.now()
   };
 
-  map.set(streamUrl, item);
+  map.set(streamKey, item);
+  broadcastStreams(tabId);
 
-  if (streamType === "HLS") {
-    const variants = await parseHlsVariants(streamUrl, headers);
-    if (variants.length > 0) {
-      item.variants = variants;
-      map.set(streamUrl, item);
-    }
+  const variants = await inspectViaBridge(item);
+  if (variants.length > 0 && map.has(streamKey)) {
+    item.variants = variants;
+    map.set(streamKey, item);
+    broadcastStreams(tabId);
   }
-
-  chrome.tabs.sendMessage(tabId, {
-    type: "MED_STREAMS_UPDATED",
-    streams: Array.from(map.values())
-  }).catch(() => {});
 }
 
-// 1. İstek başlıklarını (Referer, Cookie, User-Agent) yakala
 const beforeSendListener = (details) => {
   if (!details.requestHeaders) return;
   const parsed = {};
@@ -198,7 +210,6 @@ try {
   );
 }
 
-// 2. Yanıt başlıklarından video/akış bağlantılarını yakala
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -271,7 +282,6 @@ function extractBasename(filepath) {
   return parts[parts.length - 1] || null;
 }
 
-// 3. Otomatik dosya indirme yakalama (5 MB üzeri veya arşiv/medya uzantıları)
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url || "";
   if (!url.startsWith("http://") && !url.startsWith("https://")) return;
@@ -313,7 +323,6 @@ chrome.downloads.onCreated.addListener(async (item) => {
   }
 });
 
-// 4. Sağ tık bağlam menüleri
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -333,6 +342,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const health = await checkBridgeHealth();
   if (!health.online) return;
 
+  const titleClean = cleanPageTitle(tab?.title || "");
+
   if (info.menuItemId === "med-download-link") {
     const targetUrl = info.linkUrl || info.srcUrl;
     if (!targetUrl) return;
@@ -344,7 +355,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       referer: info.pageUrl || (tab ? tab.url : ""),
       user_agent: navigator.userAgent,
       cookie: cookieStr,
-      title: tab?.title || ""
+      title: titleClean
     });
   } else if (info.menuItemId === "med-analyze-page") {
     const tabId = tab?.id;
@@ -361,12 +372,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       referer: primary?.referer || info.pageUrl || tab?.url || "",
       user_agent: navigator.userAgent,
       cookie: cookieStr,
-      title: tab?.title || ""
+      title: titleClean
     });
   }
 });
 
-// 5. İçerik betiği (video üstü IDM kutucuğu) ve popup ile iletişim
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "GET_TAB_STREAMS") {
     const tabId = msg.tabId ?? sender.tab?.id;
@@ -386,23 +396,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       const tabId = msg.tabId ?? sender.tab?.id;
-      const tabUrl = sender.tab?.url || msg.pageUrl || "";
-      const tabTitle = sender.tab?.title || msg.title || "";
+      let mainTabTitle = "";
+      let mainTabUrl = "";
+      if (tabId !== undefined) {
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          mainTabTitle = cleanPageTitle(tab?.title || "");
+          mainTabUrl = tab?.url || "";
+        } catch {
+          // Yoksay
+        }
+      }
+
       const targetUrl = msg.url;
       const cached = requestHeadersCache.get(targetUrl) || {};
+      const finalTitle = mainTabTitle || cleanPageTitle(msg.title || "");
       const cookieStr =
         msg.cookie ||
         cached.cookie ||
         (await resolveCookiesForUrl(targetUrl)) ||
-        (tabUrl ? await resolveCookiesForUrl(tabUrl) : "");
+        (mainTabUrl ? await resolveCookiesForUrl(mainTabUrl) : "");
 
       const res = await sendToBridge({
         url: targetUrl,
         mode: "media",
-        referer: msg.referer || cached.referer || tabUrl,
+        referer: msg.referer || cached.referer || mainTabUrl || msg.pageUrl || "",
         user_agent: navigator.userAgent,
         cookie: cookieStr,
-        title: tabTitle
+        title: finalTitle
       });
       sendResponse(res);
     })();
